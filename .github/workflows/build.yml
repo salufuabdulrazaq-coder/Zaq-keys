@@ -41,8 +41,8 @@ jobs:
                   applicationId 'com.zaq.keys'
                   minSdk 24
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode 2
+                  versionName '2.0'
               }
           }
           EOF
@@ -112,23 +112,30 @@ jobs:
 
           import android.content.res.Configuration;
           import android.graphics.Color;
-          import android.graphics.drawable.GradientDrawable;
+          import android.graphics.drawable.*;
           import android.inputmethodservice.InputMethodService;
-          import android.os.Handler;
-          import android.os.Looper;
+          import android.media.AudioManager;
+          import android.os.*;
           import android.view.*;
-          import android.view.inputmethod.EditorInfo;
+          import android.view.inputmethod.*;
           import android.widget.*;
+          import java.util.*;
 
           public class KeysService extends InputMethodService {
               private LinearLayout root;
+              private PopupWindow popup;
+              private TextView shiftKey;
+              private final List<TextView> letters = new ArrayList<>();
               private int shift = 0; // 0 off, 1 once, 2 caps lock
-              private boolean symbols = false;
+              private int page = 0;  // 0 abc, 1 numbers, 2 symbols, 3 emoji
+              private long lastShift = 0, lastSpace = 0;
+              private Runnable pending;
+              private View pendingView;
               private final Handler handler = new Handler(Looper.getMainLooper());
               private final Runnable repeat = new Runnable() {
                   public void run() {
                       sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
-                      handler.postDelayed(this, 60);
+                      handler.postDelayed(this, 50);
                   }
               };
 
@@ -141,9 +148,26 @@ jobs:
               }
 
               @Override
+              public void onStartInputView(EditorInfo info, boolean restarting) {
+                  super.onStartInputView(info, restarting);
+                  page = 0;
+                  shift = 0;
+                  draw();
+                  autoCaps();
+              }
+
+              @Override
               public void onFinishInputView(boolean finishing) {
                   handler.removeCallbacks(repeat);
+                  pending = null;
+                  hidePopup();
                   super.onFinishInputView(finishing);
+              }
+
+              @Override
+              public void onUpdateSelection(int a, int b, int c, int d, int e, int f) {
+                  super.onUpdateSelection(a, b, c, d, e, f);
+                  autoCaps();
               }
 
               private boolean dark() {
@@ -155,39 +179,71 @@ jobs:
                   return Math.round(v * getResources().getDisplayMetrics().density);
               }
 
+              private int color(String night, String day) {
+                  return Color.parseColor(dark() ? night : day);
+              }
+
               private void draw() {
+                  if (root == null) return;
+                  hidePopup();
                   root.removeAllViews();
-                  root.setBackgroundColor(Color.parseColor(dark() ? "#1C1C1E" : "#D1D4DB"));
+                  letters.clear();
+                  shiftKey = null;
+                  root.setBackground(new GradientDrawable(
+                      GradientDrawable.Orientation.TOP_BOTTOM, new int[]{
+                          color("#2C2C30", "#E3E6EC"), color("#161618", "#CDD1DA")}));
                   root.setPadding(dp(3), dp(6), dp(3), dp(10));
-                  String[] rows = symbols
-                      ? new String[]{"1234567890", "@#&*()-+=", "!?.,:;'"}
-                      : new String[]{"qwertyuiop", "asdfghjkl", "zxcvbnm"};
+                  if (page == 3) drawEmoji(); else drawKeys();
+
+                  LinearLayout bottom = row();
+                  action(key(bottom, page == 0 ? "123" : "ABC", 1.6f, true), () -> {
+                      page = page == 0 ? 1 : 0;
+                      draw();
+                      autoCaps();
+                  });
+                  action(key(bottom, "☺", 1.3f, true), () -> { page = 3; draw(); });
+                  space(key(bottom, "space", 4.6f, false));
+                  action(key(bottom, "return", 2.2f, true), this::enter);
+              }
+
+              private void drawKeys() {
+                  String[] rows;
+                  if (page == 0) rows = new String[]{"qwertyuiop", "asdfghjkl", "zxcvbnm"};
+                  else if (page == 1) rows = new String[]{"1234567890", "-/:;()₦&@\"", ".,?!'"};
+                  else rows = new String[]{"[]{}#%^*+=", "_\\|~<>$€£•", ".,?!'"};
+
                   for (int i = 0; i < 3; i++) {
                       LinearLayout row = row();
-                      if (i == 1) row.setPadding(dp(16), 0, dp(16), 0);
-                      if (i == 2 && !symbols) {
-                          String icon = shift == 2 ? "⇪" : "⇧";
-                          key(row, icon, 1.4f, shift == 0).setOnClickListener(v -> {
-                              shift = (shift + 1) % 3;
+                      if (i == 1 && page == 0) row.setPadding(dp(16), 0, dp(16), 0);
+                      if (i == 2 && page == 0) {
+                          shiftKey = key(row, "⇧", 1.4f, true);
+                          action(shiftKey, this::toggleShift);
+                      } else if (i == 2) {
+                          action(key(row, page == 1 ? "#+=" : "123", 1.4f, true), () -> {
+                              page = page == 1 ? 2 : 1;
                               draw();
                           });
                       }
-                      for (char c : rows[i].toCharArray()) {
-                          String s = String.valueOf(shift > 0 ? Character.toUpperCase(c) : c);
-                          key(row, s, 1f, false).setOnClickListener(v -> {
-                              type(s);
-                              if (shift == 1) { shift = 0; draw(); }
-                          });
+                      for (String c : rows[i].split("")) {
+                          TextView t = key(row, c, 1f, false);
+                          if (page == 0) letters.add(t);
+                          character(t);
                       }
                       if (i == 2) backspace(row);
                   }
-                  LinearLayout bottom = row();
-                  key(bottom, symbols ? "ABC" : "123", 2f, true).setOnClickListener(v -> {
-                      symbols = !symbols;
-                      draw();
-                  });
-                  key(bottom, "space", 5f, false).setOnClickListener(v -> type(" "));
-                  key(bottom, "return", 2.5f, true).setOnClickListener(v -> enter());
+                  relabel();
+              }
+
+              private void drawEmoji() {
+                  String[] rows = {
+                      "😀 😂 🤣 😊 😍 😘 😎 🤔",
+                      "😢 😭 😡 😴 🙄 😅 😉 🥺",
+                      "👍 👎 👏 🙏 💪 🔥 ❤️ 🎉"};
+                  for (int i = 0; i < 3; i++) {
+                      LinearLayout row = row();
+                      for (String e : rows[i].split(" ")) character(key(row, e, 1f, false));
+                      if (i == 2) backspace(row);
+                  }
               }
 
               private LinearLayout row() {
@@ -200,13 +256,17 @@ jobs:
                   TextView t = new TextView(this);
                   t.setText(label);
                   t.setGravity(Gravity.CENTER);
-                  t.setTextSize(label.length() > 1 ? 16 : 22);
-                  t.setTextColor(dark() ? Color.WHITE : Color.BLACK);
-                  GradientDrawable bg = new GradientDrawable();
-                  bg.setCornerRadius(dp(9));
-                  bg.setColor(Color.parseColor(dark()
-                      ? (special ? "#3A3A3C" : "#636366")
-                      : (special ? "#ABB0BA" : "#FFFFFF")));
+                  t.setTextSize(label.length() > 2 ? 16 : 22);
+                  t.setTextColor(color("#FFFFFF", "#000000"));
+                  GradientDrawable shadow = new GradientDrawable();
+                  shadow.setCornerRadius(dp(10));
+                  shadow.setColor(color("#0A0A0A", "#8E929B"));
+                  GradientDrawable face = new GradientDrawable();
+                  face.setCornerRadius(dp(10));
+                  face.setColor(special ? color("#48484C", "#B3B8C3")
+                                        : color("#6B6B70", "#FFFFFF"));
+                  LayerDrawable bg = new LayerDrawable(new Drawable[]{shadow, face});
+                  bg.setLayerInset(1, 0, 0, 0, dp(1));
                   t.setBackground(bg);
                   LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -1, weight);
                   p.setMargins(dp(3), dp(5), dp(3), dp(5));
@@ -214,32 +274,188 @@ jobs:
                   return t;
               }
 
+              private void feedback(View v) {
+                  v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                  ((AudioManager) getSystemService(AUDIO_SERVICE))
+                      .playSoundEffect(AudioManager.FX_KEYPRESS_STANDARD, 0.4f);
+              }
+
+              private void action(TextView t, Runnable r) {
+                  t.setOnClickListener(v -> {
+                      flush();
+                      feedback(v);
+                      r.run();
+                  });
+              }
+
+              private void character(TextView t) {
+                  t.setOnTouchListener((v, e) -> {
+                      int a = e.getActionMasked();
+                      if (a == MotionEvent.ACTION_DOWN) {
+                          flush();
+                          feedback(v);
+                          String s = t.getText().toString();
+                          pendingView = v;
+                          pending = () -> type(s);
+                          v.setAlpha(0.6f);
+                          showPopup(v, s);
+                      } else if (a == MotionEvent.ACTION_UP) {
+                          if (pendingView == v) flush();
+                          v.setAlpha(1f);
+                      } else if (a == MotionEvent.ACTION_CANCEL) {
+                          if (pendingView == v) pending = null;
+                          v.setAlpha(1f);
+                          hidePopup();
+                      }
+                      return true;
+                  });
+              }
+
+              private void flush() {
+                  hidePopup();
+                  if (pendingView != null) pendingView.setAlpha(1f);
+                  if (pending != null) {
+                      Runnable r = pending;
+                      pending = null;
+                      r.run();
+                  }
+              }
+
+              private void showPopup(View v, String s) {
+                  hidePopup();
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(30);
+                  t.setGravity(Gravity.CENTER);
+                  t.setTextColor(color("#FFFFFF", "#000000"));
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setCornerRadius(dp(12));
+                  bg.setColor(color("#77777C", "#FFFFFF"));
+                  bg.setStroke(dp(1), color("#99999E", "#B3B8C3"));
+                  t.setBackground(bg);
+                  int w = v.getWidth() + dp(16), h = dp(60);
+                  popup = new PopupWindow(t, w, h);
+                  popup.setTouchable(false);
+                  popup.setClippingEnabled(false);
+                  popup.showAsDropDown(v, -dp(8), -(v.getHeight() + h));
+              }
+
+              private void hidePopup() {
+                  if (popup != null) popup.dismiss();
+                  popup = null;
+              }
+
+              private void toggleShift() {
+                  long now = SystemClock.uptimeMillis();
+                  if (now - lastShift < 300) shift = 2;
+                  else shift = shift == 0 ? 1 : 0;
+                  lastShift = now;
+                  relabel();
+              }
+
+              private void relabel() {
+                  for (TextView t : letters) {
+                      String s = t.getText().toString();
+                      t.setText(shift > 0 ? s.toUpperCase(Locale.ROOT)
+                                          : s.toLowerCase(Locale.ROOT));
+                  }
+                  if (shiftKey != null)
+                      shiftKey.setText(shift == 2 ? "⇪" : shift == 1 ? "⬆" : "⇧");
+              }
+
+              private void autoCaps() {
+                  InputConnection ic = getCurrentInputConnection();
+                  EditorInfo info = getCurrentInputEditorInfo();
+                  if (ic == null || info == null || shift == 2 || page != 0) return;
+                  shift = ic.getCursorCapsMode(info.inputType) != 0 ? 1 : 0;
+                  relabel();
+              }
+
+              private void type(String s) {
+                  InputConnection ic = getCurrentInputConnection();
+                  if (ic == null) return;
+                  lastSpace = 0;
+                  ic.commitText(s, 1);
+                  if (shift == 1) {
+                      shift = 0;
+                      relabel();
+                  }
+                  autoCaps();
+              }
+
+              private void typeSpace() {
+                  InputConnection ic = getCurrentInputConnection();
+                  if (ic == null) return;
+                  long now = SystemClock.uptimeMillis();
+                  CharSequence before = ic.getTextBeforeCursor(2, 0);
+                  if (now - lastSpace < 700 && before != null && before.length() == 2
+                          && before.charAt(1) == ' '
+                          && Character.isLetterOrDigit(before.charAt(0))) {
+                      ic.deleteSurroundingText(1, 0);
+                      ic.commitText(". ", 1);
+                      lastSpace = 0;
+                  } else {
+                      ic.commitText(" ", 1);
+                      lastSpace = now;
+                  }
+                  autoCaps();
+              }
+
+              private void space(TextView t) {
+                  float[] x = new float[1];
+                  boolean[] moved = new boolean[1];
+                  t.setOnTouchListener((v, e) -> {
+                      int a = e.getActionMasked();
+                      if (a == MotionEvent.ACTION_DOWN) {
+                          flush();
+                          feedback(v);
+                          x[0] = e.getX();
+                          moved[0] = false;
+                          v.setAlpha(0.6f);
+                      } else if (a == MotionEvent.ACTION_MOVE) {
+                          float dx = e.getX() - x[0];
+                          if (Math.abs(dx) > dp(12)) {
+                              sendDownUpKeyEvents(dx > 0
+                                  ? KeyEvent.KEYCODE_DPAD_RIGHT
+                                  : KeyEvent.KEYCODE_DPAD_LEFT);
+                              x[0] = e.getX();
+                              moved[0] = true;
+                          }
+                      } else if (a == MotionEvent.ACTION_UP) {
+                          v.setAlpha(1f);
+                          if (!moved[0]) typeSpace();
+                      } else if (a == MotionEvent.ACTION_CANCEL) {
+                          v.setAlpha(1f);
+                      }
+                      return true;
+                  });
+              }
+
               private void backspace(LinearLayout row) {
                   key(row, "⌫", 1.4f, true).setOnTouchListener((v, e) -> {
                       int a = e.getActionMasked();
                       if (a == MotionEvent.ACTION_DOWN) {
+                          flush();
+                          feedback(v);
+                          v.setAlpha(0.6f);
                           sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
                           handler.postDelayed(repeat, 400);
                       } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                          v.setAlpha(1f);
                           handler.removeCallbacks(repeat);
                       }
                       return true;
                   });
               }
 
-              private void type(String s) {
-                  if (getCurrentInputConnection() != null)
-                      getCurrentInputConnection().commitText(s, 1);
-              }
-
               private void enter() {
                   EditorInfo info = getCurrentInputEditorInfo();
-                  int action = info.imeOptions & EditorInfo.IME_MASK_ACTION;
-                  boolean noAction = (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0;
-                  if (!noAction && action != EditorInfo.IME_ACTION_NONE
-                          && action != EditorInfo.IME_ACTION_UNSPECIFIED
-                          && getCurrentInputConnection() != null) {
-                      getCurrentInputConnection().performEditorAction(action);
+                  InputConnection ic = getCurrentInputConnection();
+                  int act = info.imeOptions & EditorInfo.IME_MASK_ACTION;
+                  boolean none = (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0;
+                  if (!none && ic != null && act != EditorInfo.IME_ACTION_NONE
+                          && act != EditorInfo.IME_ACTION_UNSPECIFIED) {
+                      ic.performEditorAction(act);
                   } else {
                       sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);
                   }
