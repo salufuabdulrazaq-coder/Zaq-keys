@@ -1,2 +1,2 @@
 # Zaq-keys
-Balanced and impressive is keyboard fell at your reach
+Balanced and impressive ios keyboard feel at your reach
