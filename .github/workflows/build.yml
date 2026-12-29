@@ -110,8 +110,8 @@ jobs:
                   applicationId 'com.zaq.keys'
                   minSdk 24
                   targetSdk 34
-                  versionCode 5
-                  versionName '5.0'
+                  versionCode 6
+                  versionName '6.0'
               }
               signingConfigs {
                   debug {
@@ -127,6 +127,7 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.VIBRATE"/>
+            <uses-permission android:name="android.permission.INTERNET"/>
             <uses-permission android:name="android.permission.RECORD_AUDIO"/>
             <queries>
               <intent><action android:name="android.speech.RecognitionService"/></intent>
@@ -171,6 +172,7 @@ jobs:
           import android.os.Bundle;
           import android.os.Vibrator;
           import android.provider.Settings;
+          import android.text.InputType;
           import android.view.Gravity;
           import android.view.inputmethod.InputMethodManager;
           import android.widget.*;
@@ -179,6 +181,8 @@ jobs:
 
           public class MainActivity extends Activity {
               private static final int PICK_FONT = 7;
+              static final String[] TARGETS = {"English", "French", "Spanish", "Portuguese",
+                  "German", "Arabic", "Yoruba", "Hausa", "Igbo", "Nigerian Pidgin"};
               private static int lastScroll = 0;
               private SharedPreferences prefs;
               private LinearLayout page, card;
@@ -214,6 +218,16 @@ jobs:
                   toggle("Español", "lang_es", false);
                   toggle("Português", "lang_pt", false);
                   toggle("Deutsch", "lang_de", false);
+                  reset();
+
+                  section("AI assistant");
+                  note("The text you work on is sent to the service you pick. "
+                      + "Do not use it for passwords or private details.");
+                  toggle("✨ AI button", "aiKey", true);
+                  choice("Service", "aiProvider", Ai.NAMES);
+                  choice("Rewrite style", "aiTone", new String[]{"Friendly", "Formal", "Shorter"});
+                  choice("Translate to", "aiTarget", TARGETS);
+                  ai();
                   reset();
 
                   section("Font");
@@ -358,6 +372,8 @@ jobs:
                           SharedPreferences.Editor e = prefs.edit();
                           for (String k : mine) e.remove(k);
                           e.apply();
+                          if (mine.contains("aiKey"))
+                              getSharedPreferences("zaq_secret", MODE_PRIVATE).edit().clear().apply();
                           if (mine.contains("font")) new File(getFilesDir(), "custom.ttf").delete();
                           redraw();
                       }).show());
@@ -434,6 +450,7 @@ jobs:
                       prefs.edit().putInt(key, n).apply();
                       b.setText(label + ": " + options[n]);
                       tick();
+                      if (key.equals("aiProvider")) redraw();
                   });
               }
 
@@ -458,6 +475,35 @@ jobs:
                       prefs.edit().putStringSet(key, s).apply();
                       redraw();
                   });
+              }
+
+              private void ai() {
+                  final int provider = prefs.getInt("aiProvider", 0);
+                  final SharedPreferences secret = getSharedPreferences("zaq_secret", MODE_PRIVATE);
+                  boolean saved = !secret.getString("key" + provider, "").isEmpty();
+                  EditText key = input(saved ? Ai.NAMES[provider] + " key saved ✓"
+                      : "Paste your " + Ai.NAMES[provider] + " API key");
+                  key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  button("Save key", () -> {
+                      String k = key.getText().toString().trim();
+                      if (k.isEmpty()) return;
+                      secret.edit().putString("key" + provider, k).apply();
+                      redraw();
+                  });
+                  if (saved) button("Remove key", () -> {
+                      secret.edit().remove("key" + provider).apply();
+                      redraw();
+                  });
+                  note("Model (leave empty for " + Ai.MODELS[provider] + ")");
+                  EditText model = input("Model name");
+                  model.setText(prefs.getString("aiModel" + provider, ""));
+                  button("Save model", () -> {
+                      prefs.edit().putString("aiModel" + provider,
+                          model.getText().toString().trim()).apply();
+                      tick();
+                  });
+                  groupKeys.add("aiModel0");
+                  groupKeys.add("aiModel1");
               }
 
               private void dictionary() {
@@ -614,6 +660,101 @@ jobs:
                       if (i.name.contains(q) && !out.contains(i.chars)) out.add(i.chars);
                   }
                   return out;
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/zaq/keys/Ai.java <<'EOF'
+          package com.zaq.keys;
+
+          import java.io.*;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import org.json.*;
+
+          // One request to Gemini or Claude. Runs off the main thread.
+          class Ai {
+              static final String[] NAMES = {"Gemini", "Claude"};
+              static final String[] MODELS = {"gemini-3.1-flash-lite", "claude-haiku-5-5"};
+
+              static class Failed extends Exception {
+                  Failed(String message) { super(message); }
+              }
+
+              static String ask(int provider, String model, String key, String task, String text)
+                      throws Failed {
+                  HttpURLConnection http = null;
+                  try {
+                      JSONObject body = new JSONObject();
+                      URL url;
+                      if (provider == 0) {
+                          url = new URL("https://generativelanguage.googleapis.com/v1beta/models/"
+                              + model + ":generateContent");
+                          body.put("systemInstruction", new JSONObject().put("parts",
+                              new JSONArray().put(new JSONObject().put("text", task))));
+                          body.put("contents", new JSONArray().put(new JSONObject().put("role", "user")
+                              .put("parts", new JSONArray().put(new JSONObject().put("text", text)))));
+                      } else {
+                          url = new URL("https://api.anthropic.com/v1/messages");
+                          body.put("model", model).put("max_tokens", 4096).put("system", task);
+                          body.put("messages", new JSONArray().put(
+                              new JSONObject().put("role", "user").put("content", text)));
+                      }
+                      http = (HttpURLConnection) url.openConnection();
+                      http.setConnectTimeout(15000);
+                      http.setReadTimeout(60000);
+                      http.setRequestMethod("POST");
+                      http.setDoOutput(true);
+                      http.setRequestProperty("content-type", "application/json");
+                      if (provider == 0) http.setRequestProperty("x-goog-api-key", key);
+                      else {
+                          http.setRequestProperty("x-api-key", key);
+                          http.setRequestProperty("anthropic-version", "2023-06-01");
+                      }
+                      try (OutputStream out = http.getOutputStream()) {
+                          out.write(body.toString().getBytes("UTF-8"));
+                      }
+                      int code = http.getResponseCode();
+                      if (code == 401 || code == 403) throw new Failed("Check your API key");
+                      if (code == 404) throw new Failed("Model name not found");
+                      if (code == 429) throw new Failed("Usage limit reached. Wait a bit");
+                      if (code != 200) throw new Failed("AI error " + code);
+
+                      ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                      try (InputStream in = http.getInputStream()) {
+                          byte[] buf = new byte[8192];
+                          int n;
+                          while ((n = in.read(buf)) > 0) bytes.write(buf, 0, n);
+                      }
+                      JSONObject reply = new JSONObject(bytes.toString("UTF-8"));
+                      StringBuilder result = new StringBuilder();
+                      String stop;
+                      JSONArray parts;
+                      if (provider == 0) {
+                          JSONObject first = reply.getJSONArray("candidates").getJSONObject(0);
+                          stop = first.optString("finishReason");
+                          parts = first.getJSONObject("content").getJSONArray("parts");
+                      } else {
+                          stop = reply.optString("stop_reason");
+                          parts = reply.getJSONArray("content");
+                      }
+                      for (int i = 0; i < parts.length(); i++) {
+                          JSONObject part = parts.getJSONObject(i);
+                          if (!part.optBoolean("thought")) result.append(part.optString("text"));
+                      }
+                      // never replace your text with a cut-off answer
+                      if (stop.equals("MAX_TOKENS") || stop.equals("max_tokens"))
+                          throw new Failed("Answer too long. Select less text");
+                      if (stop.equals("refusal") || result.toString().trim().isEmpty())
+                          throw new Failed("The AI gave no answer");
+                      return result.toString().trim();
+                  } catch (IOException e) {
+                      throw new Failed("No internet connection");
+                  } catch (JSONException e) {
+                      throw new Failed("The AI gave no answer");
+                  } finally {
+                      if (http != null) http.disconnect();
+                  }
               }
           }
           EOF
@@ -795,7 +936,8 @@ jobs:
               static final int CHAR = 0, SHIFT = 1, DEL = 2, MODE = 3, SPACE = 4, ENTER = 5,
                   EMOJI = 6, GLOBE = 7, MIC = 8, SYM = 9, SUG = 10, CLIP = 11, CLOSE = 12,
                   PIN = 13, REMOVE = 14, MORE = 15,
-                  SEARCH = 16, TAB = 17, RESULT = 18, SIDE = 19, FULL = 20;
+                  SEARCH = 16, TAB = 17, RESULT = 18, SIDE = 19, FULL = 20,
+                  AI = 21, ACT = 22, PICK = 23, RETRY = 24;
 
               static class Key {
                   final RectF r;
@@ -824,6 +966,8 @@ jobs:
               private float scroll, maxScroll; // emoji grid
               private final float[] groupAt = new float[10];
               private List<String> results = new ArrayList<>();
+              private List<String> answers = new ArrayList<>();
+              private String note = "";
               private List<String> alts;       // long-press choices
               private int altIndex;
               private float altLeft, altCell, altTop;
@@ -918,6 +1062,14 @@ jobs:
 
               private void add(int type, String text, float x, float y, float w, float h) {
                   keys.add(new Key(type, text, x, y, w, h));
+              }
+
+              // the AI result page: a note while waiting or on error, then the answers
+              void ai(String message, List<String> result) {
+                  note = message;
+                  answers = result;
+                  if (page == 7) rebuild();
+                  else show(7);
               }
 
               void search(String q) {
@@ -1021,6 +1173,20 @@ jobs:
                       y4 = top + rh * 3;
                       add(CLOSE, "ABC", 0, y4 + rh * 0, kw0 / 2, rh);
                       add(MORE, "More", kw0 / 2, y4, kw0 / 2, rh);
+                  } else if (page == 6) {
+                      String[] jobs = {"Fix grammar", "Rewrite", "Translate", "Reply ideas"};
+                      for (int i = 0; i < 4; i++)
+                          add(ACT, jobs[i], (i % 2) * kw0 / 2, top + (i / 2) * rh * 1.5f,
+                              kw0 / 2, rh * 1.5f);
+                      y4 = top + rh * 3;
+                      add(CLOSE, "ABC", 0, y4, kw0, rh);
+                  } else if (page == 7) {
+                      int n = answers.size();
+                      for (int i = 0; i < n; i++)
+                          add(PICK, "" + i, 0, top + i * rh * 3 / n, kw0, rh * 3 / n);
+                      y4 = top + rh * 3;
+                      add(CLOSE, "Cancel", 0, y4, kw0 / 2, rh);
+                      add(RETRY, "Try again", kw0 / 2, y4, kw0 / 2, rh);
                   } else if (page == 5) {
                       add(CLOSE, "✕", kw0 - u * 1.4f, 0, u * 1.4f, top);
                       for (int i = 0; i < results.size(); i++)
@@ -1046,6 +1212,8 @@ jobs:
                       keys.add(new Key(GLOBE, "", x0 + dp(12), ty, dp(60), dp(48)));
                   if (prefs.getBoolean("micKey", true))
                       keys.add(new Key(MIC, "", x0 + kw0 - dp(72), ty, dp(60), dp(48)));
+                  if (page < 3 && prefs.getBoolean("aiKey", true))
+                      keys.add(new Key(AI, "", x0 + kw0 / 2 - dp(30), ty, dp(60), dp(48)));
                   float gap = w - kw0;
                   if (hand != 0 && gap > dp(24)) {
                       float gx = hand == 1 ? kw0 : 0;
@@ -1117,6 +1285,7 @@ jobs:
                       float cx = k.r.centerX(), cy = k.r.centerY();
                       if (k.type == GLOBE) { icon(c, GLOBE, cx, cy, ink); continue; }
                       if (k.type == MIC) { icon(c, MIC, cx, cy, ime.listening() ? accent() : ink); continue; }
+                      if (k.type == AI) { text(c, "✨", cx, cy, 22, ink); continue; }
                       if (k.type == SIDE) {
                           text(c, prefs.getInt("hand", 0) == 1 ? "›" : "‹", cx, cy, 30, ink);
                           continue;
@@ -1149,7 +1318,8 @@ jobs:
 
                       RectF f = new RectF(k.r);
                       f.inset(dp(3), dp(5));
-                      boolean special = k.type != CHAR && k.type != SPACE && k.type != CLIP;
+                      boolean special = k.type != CHAR && k.type != SPACE && k.type != CLIP
+                          && k.type != ACT && k.type != PICK;
                       int fill = night
                           ? Color.argb(special ? 38 : 70 + (100 - glass) / 3, 255, 255, 255)
                           : Color.argb(special ? 150 : 255 - glass / 2, 255, 255, 255);
@@ -1170,6 +1340,9 @@ jobs:
                           if (page == 0 && top >= 0 && prefs.getBoolean("hints", true))
                               text(c, "" + "1234567890".charAt(top), f.right - dp(7), f.top + dp(9), 9,
                                   (ink & 0x00FFFFFF) | 0x80000000);
+                      } else if (k.type == PICK) {
+                          int i = Integer.parseInt(k.text);
+                          if (i < answers.size()) paragraph(c, answers.get(i), f, ink);
                       } else if (k.type == CLIP) {
                           int i = Integer.parseInt(k.text);
                           if (i < ime.clips.size()) {
@@ -1194,6 +1367,9 @@ jobs:
                           text(c, k.text, cx, cy, 17, ink);
                       }
                   }
+
+                  if (page == 7 && answers.isEmpty())
+                      text(c, note, x0 + kw0 / 2, barH() + rowH() * 1.5f, 16, ink);
 
                   if (page == 4 && ime.clips.isEmpty())
                       text(c, "Copy something and it shows here", x0 + kw0 / 2, barH() + rowH(), 15, ink);
@@ -1250,6 +1426,15 @@ jobs:
                           mid, y, 16, ink);
                       return;
                   }
+                  if (page == 6) {
+                      text(c, "✨ Your text goes to " + Ai.NAMES[prefs.getInt("aiProvider", 0)],
+                          mid, y, 14, ink);
+                      return;
+                  }
+                  if (page == 7) {
+                      text(c, answers.isEmpty() ? "✨" : "✨ Tap a result to use it", mid, y, 15, ink);
+                      return;
+                  }
                   if (page == 3 || page == 4) return;
                   float t = prefs.getBoolean("animate", true) ? Math.min(1f,
                       (SystemClock.uptimeMillis() - fadeStart) / (float) prefs.getInt("animMs", 220))
@@ -1275,6 +1460,42 @@ jobs:
                       c.drawRect(x, dp(12), x + dp(1), barH() - dp(12), p);
                   }
                   if (t < 1f) postInvalidateOnAnimation();
+              }
+
+              // wraps text and makes it smaller until it fits the box
+              private void paragraph(Canvas c, String s, RectF f, int color) {
+                  p.setTypeface(face);
+                  p.setStyle(Paint.Style.FILL);
+                  float width = f.width() - dp(20), size = 17;
+                  List<String> lines;
+                  while (true) {
+                      p.setTextSize(dp(size));
+                      lines = new ArrayList<>();
+                      for (String part : s.split("\n")) {
+                          String rest = part.trim();
+                          while (!rest.isEmpty()) {
+                              int n = Math.max(1, p.breakText(rest, true, width, null));
+                              if (n < rest.length()) {
+                                  int space = rest.lastIndexOf(' ', n);
+                                  if (space > 0) n = space;
+                              }
+                              lines.add(rest.substring(0, n));
+                              rest = rest.substring(n).trim();
+                          }
+                      }
+                      if (lines.size() * dp(size + 4) <= f.height() - dp(8) || size <= 11) break;
+                      size--;
+                  }
+                  int fit = Math.max(1, (int) ((f.height() - dp(8)) / dp(size + 4)));
+                  if (lines.size() > fit) {
+                      lines = new ArrayList<>(lines.subList(0, fit));
+                      lines.set(fit - 1, lines.get(fit - 1) + "…");
+                  }
+                  float y = f.centerY() - (lines.size() - 1) * dp(size + 4) / 2f;
+                  for (String line : lines) {
+                      text(c, line, f.centerX(), y, size, color);
+                      y += dp(size + 4);
+                  }
               }
 
               private void word(Canvas c, String s, float x, float y, float scale, int color) {
@@ -1671,6 +1892,9 @@ jobs:
               private boolean autoSpace;
               private String undoTyped, undoDone;
               private SpeechRecognizer speech;
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private int request = 0;
+              private String job, selected, textBefore, textAfter;
 
               @Override
               public void onCreate() {
@@ -1709,6 +1933,7 @@ jobs:
               @Override
               public void onStartInputView(EditorInfo info, boolean restarting) {
                   super.onStartInputView(info, restarting);
+                  request++;
                   view.reset();
                   view.loadStyle();
                   engine.reload(this);
@@ -1724,6 +1949,7 @@ jobs:
 
               @Override
               public void onFinishInputView(boolean finishing) {
+                  request++;
                   if (view != null) view.reset();
                   stopSpeech();
                   super.onFinishInputView(finishing);
@@ -1804,6 +2030,7 @@ jobs:
                       shift = 0;
                       view.show(5);
                   } else if (type == KeyboardView.CLOSE) {
+                      request++; // ignore any answer still on the way
                       view.show(0);
                       refresh();
                   } else if (type == KeyboardView.CLIP) {
@@ -1821,6 +2048,15 @@ jobs:
                       if (i < clips.size()) clips.remove(i);
                       saveClips();
                       view.rebuild();
+                  } else if (type == KeyboardView.AI) {
+                      if (secret()) flash("AI is off in password fields");
+                      else view.show(6);
+                  } else if (type == KeyboardView.ACT) {
+                      startAi(text);
+                  } else if (type == KeyboardView.RETRY) {
+                      if (job != null) startAi(job);
+                  } else if (type == KeyboardView.PICK) {
+                      useAnswer(Integer.parseInt(text));
                   } else if (type == KeyboardView.MORE) {
                       view.nextClips();
                   } else if (type == KeyboardView.ENTER) {
@@ -1834,290 +2070,4 @@ jobs:
 
               // while searching emoji, typing goes into the search box
               private boolean searchKey(int type, String text) {
-                  if (type == KeyboardView.CHAR) view.search(view.query + text);
-                  else if (type == KeyboardView.SPACE) view.search(view.query + " ");
-                  else if (type == KeyboardView.RESULT) emoji(text);
-                  else if (type == KeyboardView.CLOSE) view.show(3);
-                  else if (type == KeyboardView.SHIFT) return true;
-                  else return false;
-                  return true;
-              }
-
-              private void emoji(String e) {
-                  InputConnection ic = getCurrentInputConnection();
-                  if (ic != null) ic.commitText(e, 1);
-                  view.used(e);
-                  undoDone = null;
-              }
-
-              void alternate(String s) {
-                  if (view.page == 3) emoji(s);
-                  else if (view.page == 5) view.search(view.query + s);
-                  else character(s);
-              }
-
-              private void toggleShift() {
-                  long now = SystemClock.uptimeMillis();
-                  shift = now - lastShift < 300 ? 2 : shift == 0 ? 1 : 0;
-                  lastShift = now;
-                  view.invalidate();
-              }
-
-              void lockShift() {
-                  shift = shift == 2 ? 0 : 2;
-                  view.invalidate();
-              }
-
-              void deleteWord() {
-                  if (view.page == 5) {
-                      view.search("");
-                      return;
-                  }
-                  InputConnection ic = getCurrentInputConnection();
-                  if (ic == null) return;
-                  String s = before(64);
-                  int i = s.length();
-                  while (i > 0 && Character.isWhitespace(s.charAt(i - 1))) i--;
-                  while (i > 0 && !Character.isWhitespace(s.charAt(i - 1))) i--;
-                  if (s.length() > i) ic.deleteSurroundingText(s.length() - i, 0);
-                  else sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
-                  undoDone = null;
-                  refresh();
-              }
-
-              private void character(String s) {
-                  InputConnection ic = getCurrentInputConnection();
-                  if (ic == null) return;
-                  boolean punct = s.length() == 1 && ".,?!;:".contains(s);
-                  ic.beginBatchEdit();
-                  if (punct) {
-                      if (autoSpace && before(1).equals(" ")) ic.deleteSurroundingText(1, 0);
-                      autocorrect(ic, s);
-                      ic.commitText(s, 1);
-                      if (autoSpace && on("auto")) ic.commitText(" ", 1);
-                  } else {
-                      undoDone = null;
-                      ic.commitText(s, 1);
-                  }
-                  ic.endBatchEdit();
-                  autoSpace = false;
-                  lastSpace = 0;
-                  if (shift == 1) shift = 0;
-                  refresh();
-              }
-
-              private void autocorrect(InputConnection ic, String end) {
-                  undoDone = null;
-                  if (!plain()) return;
-                  String typed = word();
-                  if (typed.isEmpty()) return;
-                  String fix = engine.expand(typed);
-                  if (fix == null && on("correct")) fix = engine.correct(typed);
-                  if (fix == null) return;
-                  ic.deleteSurroundingText(typed.length(), 0);
-                  ic.commitText(fix, 1);
-                  undoTyped = typed;
-                  undoDone = fix + end;
-              }
-
-              private void space() {
-                  InputConnection ic = getCurrentInputConnection();
-                  if (ic == null) return;
-                  long now = SystemClock.uptimeMillis();
-                  String two = before(2);
-                  ic.beginBatchEdit();
-                  if (on("auto") && on("doubleSpace") && plain() && now - lastSpace < 700 && two.length() == 2
-                          && two.charAt(1) == ' ' && Character.isLetterOrDigit(two.charAt(0))) {
-                      ic.deleteSurroundingText(1, 0);
-                      ic.commitText(". ", 1);
-                      lastSpace = 0;
-                  } else {
-                      autocorrect(ic, " ");
-                      ic.commitText(" ", 1);
-                      lastSpace = now;
-                  }
-                  ic.endBatchEdit();
-                  autoSpace = false;
-                  if (view.page == 1 || view.page == 2) view.show(0);
-                  refresh();
-              }
-
-              void delete() {
-                  if (view.page == 5) {
-                      String q = view.query;
-                      if (!q.isEmpty()) view.search(q.substring(0, q.length() - 1));
-                      return;
-                  }
-                  InputConnection ic = getCurrentInputConnection();
-                  if (ic == null) return;
-                  if (undoDone != null && before(undoDone.length()).equals(undoDone)) {
-                      // backspace right after a correction brings your word back
-                      ic.beginBatchEdit();
-                      ic.deleteSurroundingText(undoDone.length(), 0);
-                      ic.commitText(undoTyped, 1);
-                      ic.endBatchEdit();
-                      engine.learn(this, undoTyped);
-                  } else {
-                      sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
-                  }
-                  undoDone = null;
-                  autoSpace = false;
-                  refresh();
-              }
-
-              void pick(String s) {
-                  InputConnection ic = getCurrentInputConnection();
-                  if (ic == null || s.isEmpty()) return;
-                  String typed = word();
-                  if (s.startsWith("\u201c")) {
-                      s = typed;
-                      engine.learn(this, typed);
-                  }
-                  ic.beginBatchEdit();
-                  ic.deleteSurroundingText(typed.length(), 0);
-                  ic.commitText(s + " ", 1);
-                  ic.endBatchEdit();
-                  buzz();
-                  autoSpace = true;
-                  undoDone = null;
-                  refresh();
-              }
-
-              void glide(String w) {
-                  InputConnection ic = getCurrentInputConnection();
-                  if (ic == null) return;
-                  if (w.equals("i")) w = "I";
-                  if (shift == 2) w = w.toUpperCase(Locale.ROOT);
-                  else if (shift == 1) w = Character.toUpperCase(w.charAt(0)) + w.substring(1);
-                  String prev = before(1);
-                  if (!prev.isEmpty() && !Character.isWhitespace(prev.charAt(0))) w = " " + w;
-                  ic.commitText(w + " ", 1);
-                  autoSpace = true;
-                  undoDone = null;
-                  if (shift == 1) shift = 0;
-                  refresh();
-              }
-
-              void cursor(int dx, int dy) {
-                  if (dx != 0) {
-                      sendDownUpKeyEvents(dx > 0
-                          ? KeyEvent.KEYCODE_DPAD_RIGHT : KeyEvent.KEYCODE_DPAD_LEFT);
-                  } else if ((getCurrentInputEditorInfo().inputType
-                          & InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0) {
-                      sendDownUpKeyEvents(dy > 0
-                          ? KeyEvent.KEYCODE_DPAD_DOWN : KeyEvent.KEYCODE_DPAD_UP);
-                  }
-              }
-
-              boolean actionKey() {
-                  EditorInfo info = getCurrentInputEditorInfo();
-                  if (info == null) return false;
-                  int act = info.imeOptions & EditorInfo.IME_MASK_ACTION;
-                  return (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) == 0
-                      && act != EditorInfo.IME_ACTION_NONE
-                      && act != EditorInfo.IME_ACTION_UNSPECIFIED;
-              }
-
-              private void enter() {
-                  InputConnection ic = getCurrentInputConnection();
-                  if (ic == null) return;
-                  autocorrect(ic, "");
-                  undoDone = null;
-                  if (actionKey()) ic.performEditorAction(
-                      getCurrentInputEditorInfo().imeOptions & EditorInfo.IME_MASK_ACTION);
-                  else sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);
-              }
-
-              private void readClip() {
-                  if (!on("clipSave")) return;
-                  try {
-                      ClipData clip = ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
-                          .getPrimaryClip();
-                      if (clip == null || clip.getItemCount() == 0) return;
-                      PersistableBundle extra = clip.getDescription().getExtras();
-                      if (extra != null && extra.getBoolean("android.content.extra.IS_SENSITIVE")) return;
-                      CharSequence s = clip.getItemAt(0).coerceToText(this);
-                      if (s == null || s.length() == 0 || s.length() > 5000) return;
-                      String t = s.toString();
-                      // the last copy stays on the clipboard, so do not bring back a deleted one
-                      if (t.equals(prefs.getString("lastClip", ""))) return;
-                      prefs.edit().putString("lastClip", t).apply();
-                      for (Clip c : clips) if (c.text.equals(t)) return;
-                      clips.add(0, new Clip(t, false));
-                      int loose = 0;
-                      for (int i = 0; i < clips.size(); i++)
-                          if (!clips.get(i).pinned && ++loose > 12) clips.remove(i--);
-                      saveClips();
-                  } catch (RuntimeException ignored) { }
-              }
-
-              private void loadClips() {
-                  try {
-                      JSONArray a = new JSONArray(prefs.getString("clips", "[]"));
-                      for (int i = 0; i < a.length(); i++) {
-                          JSONObject o = a.getJSONObject(i);
-                          clips.add(new Clip(o.getString("t"), o.getBoolean("p")));
-                      }
-                  } catch (JSONException ignored) { }
-              }
-
-              private void saveClips() {
-                  Collections.sort(clips, (x, z) -> Boolean.compare(z.pinned, x.pinned));
-                  JSONArray a = new JSONArray();
-                  try {
-                      for (Clip c : clips)
-                          a.put(new JSONObject().put("t", c.text).put("p", c.pinned));
-                  } catch (JSONException ignored) { }
-                  prefs.edit().putString("clips", a.toString()).apply();
-              }
-
-              void openClipboard() {
-                  readClip();
-                  view.show(4);
-              }
-
-              private List<String> languages() {
-                  List<String> out = new ArrayList<>();
-                  out.add("en");
-                  for (String l : new String[]{"fr", "es", "pt", "de"})
-                      if (prefs.getBoolean("lang_" + l, false)) out.add(l);
-                  return out;
-              }
-
-              private void nextLanguage() {
-                  List<String> all = languages();
-                  if (all.size() == 1) {
-                      flash("Turn on languages in the Zaq Keys app");
-                      return;
-                  }
-                  String code = all.get((all.indexOf(engine.lang) + 1) % all.size());
-                  engine = new Engine(this, code);
-                  Locale l = new Locale(code);
-                  flash(l.getDisplayLanguage(l));
-                  refresh();
-              }
-
-              private void flash(String s) {
-                  view.setStatus(s);
-                  view.postDelayed(() -> { if (speech == null) view.setStatus(null); }, 1200);
-              }
-
-              boolean listening() { return speech != null; }
-
-              void openSettings() {
-                  startActivity(new Intent(this, MainActivity.class)
-                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-              }
-
-              private void applyBlur() {
-                  if (Build.VERSION.SDK_INT < 31) return;
-                  Window window = getWindow().getWindow();
-                  if (window == null) return;
-                  WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-                  if (on("blur") && wm.isCrossWindowBlurEnabled()) {
-                      float r = prefs.getInt("corner", 28) * getResources().getDisplayMetrics().density;
-                      GradientDrawable shape = new GradientDrawable();
-                      shape.setColor(0x01000000);
-                      shape.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
-                      window.setBackgroundDrawable(shape);
-                      window.setBackgroundBlurRa
+                  if (type == KeyboardView.CHAR) view.search(view.qu
