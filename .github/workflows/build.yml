@@ -56,23 +56,38 @@ jobs:
           </resources>
           XML
 
+          curl -fsSL -o app/src/main/assets/emoji.txt \
+            https://unicode.org/Public/emoji/latest/emoji-test.txt \
+            || curl -fsSL -o app/src/main/assets/emoji.txt \
+            https://unicode.org/Public/17.0.0/emoji/emoji-test.txt
+          grep -q 'fully-qualified' app/src/main/assets/emoji.txt
+          curl -fsSL -o app/src/main/assets/inter.ttf \
+            'https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf' \
+            || rm -f app/src/main/assets/inter.ttf
+
           python3 - <<'EOF'
           import math, random, struct, wave
           random.seed(3)
           rate = 44100
-          def click(name, freq, ms, vol):
+          def click(name, f1, f2, ms, vol):
               w = wave.open('app/src/main/res/raw/%s.wav' % name, 'wb')
               w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
               n = int(rate * ms / 1000)
               data = b''
+              last = 0.0
               for i in range(n):
-                  env = math.exp(-7.0 * i / n) * min(1.0, i / 20.0)
-                  s = 0.6 * math.sin(2 * math.pi * freq * i / rate) + 0.4 * random.uniform(-1, 1)
-                  data += struct.pack('<h', int(32767 * vol * env * s))
+                  t = i / rate
+                  noise = random.uniform(-1, 1)
+                  snap = (noise - last) * 0.5 * math.exp(-t * 1400)
+                  last = noise
+                  body = 0.7 * math.sin(2 * math.pi * f1 * t) * math.exp(-t * 420)
+                  ring = 0.3 * math.sin(2 * math.pi * f2 * t) * math.exp(-t * 700)
+                  s = max(-1.0, min(1.0, snap + body + ring)) * min(1.0, i / 8.0) * min(1.0, (n - i) / 40.0)
+                  data += struct.pack('<h', int(32767 * vol * s))
               w.writeframes(data); w.close()
-          click('tap', 1700, 22, 0.5)
-          click('del_key', 1100, 26, 0.5)
-          click('mod', 800, 30, 0.45)
+          click('tap', 1250, 3100, 18, 0.6)
+          click('del_key', 850, 2300, 22, 0.6)
+          click('mod', 650, 1800, 24, 0.55)
           EOF
 
           cat > settings.gradle <<'EOF'
@@ -95,8 +110,8 @@ jobs:
                   applicationId 'com.zaq.keys'
                   minSdk 24
                   targetSdk 34
-                  versionCode 4
-                  versionName '4.0'
+                  versionCode 5
+                  versionName '5.0'
               }
               signingConfigs {
                   debug {
@@ -145,21 +160,30 @@ jobs:
 
           import android.Manifest;
           import android.app.Activity;
+          import android.app.AlertDialog;
           import android.content.Intent;
           import android.content.SharedPreferences;
           import android.content.res.ColorStateList;
           import android.graphics.Color;
+          import android.graphics.Typeface;
           import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
           import android.os.Bundle;
+          import android.os.Vibrator;
           import android.provider.Settings;
           import android.view.Gravity;
-          import android.view.View;
           import android.view.inputmethod.InputMethodManager;
           import android.widget.*;
+          import java.io.*;
+          import java.util.*;
 
           public class MainActivity extends Activity {
+              private static final int PICK_FONT = 7;
+              private static int lastScroll = 0;
               private SharedPreferences prefs;
               private LinearLayout page, card;
+              private ScrollView scroll;
+              private final List<String> groupKeys = new ArrayList<>();
 
               @Override
               protected void onCreate(Bundle b) {
@@ -168,9 +192,7 @@ jobs:
                   page = new LinearLayout(this);
                   page.setOrientation(LinearLayout.VERTICAL);
                   page.setPadding(dp(16), dp(24), dp(16), dp(48));
-
-                  TextView head = text("Zaq Keys", 32);
-                  page.addView(head);
+                  page.addView(text("Zaq Keys", 32));
 
                   section("Set up");
                   button("Enable Zaq Keys", () ->
@@ -186,14 +208,26 @@ jobs:
                   test.setHintTextColor(0x99FFFFFF);
                   card.addView(test);
 
-                  section("Languages (globe key)");
+                  section("Languages");
                   note("English is always on. Turn on others, then tap the globe to change.");
                   toggle("Français", "lang_fr", false);
                   toggle("Español", "lang_es", false);
                   toggle("Português", "lang_pt", false);
                   toggle("Deutsch", "lang_de", false);
+                  reset();
 
-                  section("Glass");
+                  section("Font");
+                  choice("Keyboard font", "font", new String[]{"Inter", "Phone font", "Imported"});
+                  button("Import a font (.ttf or .otf)", () -> {
+                      Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      pick.addCategory(Intent.CATEGORY_OPENABLE);
+                      pick.setType("*/*");
+                      startActivityForResult(pick, PICK_FONT);
+                  });
+                  groupKeys.add("font");
+                  reset();
+
+                  section("Glass and colour");
                   choice("Theme", "theme", new String[]{"Auto", "Light", "Dark"});
                   choice("Accent colour", "accent",
                       new String[]{"Blue", "Purple", "Green", "Pink", "Orange"});
@@ -201,23 +235,29 @@ jobs:
                   slider("Blur amount", "blurRadius", 5, 80, 40);
                   slider("Background clearness", "clear", 0, 80, 35);
                   slider("Key clearness", "glass", 0, 100, 35);
+                  reset();
 
-                  section("Layout");
-                  slider("Key height", "height", 44, 64, 52);
+                  section("Size and one-handed mode");
+                  choice("One-handed mode", "hand", new String[]{"Off", "Left hand", "Right hand"});
+                  slider("Keyboard width %", "width", 70, 100, 100);
+                  slider("Key height", "height", 40, 70, 52);
+                  slider("Raise from bottom", "lift", 0, 60, 0);
                   slider("Key roundness", "radius", 4, 20, 9);
                   slider("Panel roundness", "corner", 0, 40, 28);
                   slider("Letter size", "letter", 18, 28, 23);
+                  reset();
+
+                  section("Keys");
+                  toggle("Number hints on top row", "hints", true);
                   toggle("\"A\" on space bar", "spaceA", true);
                   toggle("Emoji key", "emojiKey", true);
                   toggle("Globe key", "globeKey", true);
                   toggle("Mic key", "micKey", true);
                   toggle("Home bar", "homebar", true);
                   toggle("Key pop-ups", "popup", true);
+                  reset();
 
                   section("Typing");
-                  toggle("Suggestions", "suggest", true);
-                  toggle("Suggestion slide animation", "animate", true);
-                  slider("Animation time (ms)", "animMs", 100, 500, 260);
                   toggle("Auto-correction", "correct", true);
                   toggle("Auto capitals and punctuation", "auto", true);
                   toggle("Double space for full stop", "doubleSpace", true);
@@ -226,20 +266,52 @@ jobs:
                   toggle("Long-press return for clipboard", "clipHold", true);
                   toggle("Save clipboard history", "clipSave", true);
                   slider("Long-press time (ms)", "hold", 200, 600, 320);
+                  reset();
 
-                  section("Feedback");
+                  section("Suggestions");
+                  toggle("Show suggestions", "suggest", true);
+                  toggle("Fade and scale animation", "animate", true);
+                  slider("Animation time (ms)", "animMs", 100, 500, 220);
+                  slider("Scale amount %", "scaleAmt", 0, 25, 8);
+                  reset();
+
+                  section("Sound and haptics");
                   toggle("Key sounds", "sound", true);
                   slider("Sound volume", "volume", 0, 100, 50);
                   toggle("Haptics", "haptic", true);
                   slider("Haptic length (ms)", "buzz", 5, 30, 12);
+                  reset();
 
-                  ScrollView scroll = new ScrollView(this);
+                  section("Personal dictionary");
+                  note("Words here are never auto-corrected. Tap a word to remove it.");
+                  dictionary();
+                  reset();
+
+                  section("Word shortcuts");
+                  note("Example: omw becomes On my way. Type the shortcut, then space.");
+                  shortcuts();
+                  reset();
+
+                  scroll = new ScrollView(this);
                   scroll.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
                       new int[]{Color.parseColor("#14265E"), Color.parseColor("#4B2A73"),
                           Color.parseColor("#0E4F5C")}));
                   scroll.setFitsSystemWindows(true);
                   scroll.addView(page);
                   setContentView(scroll);
+                  scroll.post(() -> scroll.scrollTo(0, lastScroll));
+              }
+
+              // rebuilds the screen and stays at the same place
+              private void redraw() {
+                  lastScroll = scroll.getScrollY();
+                  recreate();
+              }
+
+              private void tick() {
+                  if (!prefs.getBoolean("haptic", true)) return;
+                  Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+                  if (v != null) v.vibrate(6);
               }
 
               private int dp(int v) {
@@ -263,6 +335,7 @@ jobs:
               }
 
               private void section(String s) {
+                  groupKeys.clear();
                   TextView t = text(s, 15);
                   t.setPadding(dp(12), dp(24), 0, dp(8));
                   page.addView(t);
@@ -271,6 +344,23 @@ jobs:
                   card.setPadding(dp(16), dp(10), dp(16), dp(10));
                   card.setBackground(glass(28, 0x40FFFFFF, 0x1AFFFFFF));
                   page.addView(card);
+              }
+
+              // one button that restores everything added to the current group
+              private void reset() {
+                  final List<String> mine = new ArrayList<>(groupKeys);
+                  TextView b = pill("Reset this group");
+                  b.setTextColor(0xFFFFB4AB);
+                  b.setOnClickListener(v -> new AlertDialog.Builder(this)
+                      .setMessage("Reset this group to default?")
+                      .setNegativeButton("Cancel", null)
+                      .setPositiveButton("Reset", (d, w) -> {
+                          SharedPreferences.Editor e = prefs.edit();
+                          for (String k : mine) e.remove(k);
+                          e.apply();
+                          if (mine.contains("font")) new File(getFilesDir(), "custom.ttf").delete();
+                          redraw();
+                      }).show());
               }
 
               private void note(String s) {
@@ -291,21 +381,29 @@ jobs:
               }
 
               private void button(String s, Runnable r) {
-                  pill(s).setOnClickListener(v -> r.run());
+                  pill(s).setOnClickListener(v -> {
+                      tick();
+                      r.run();
+                  });
               }
 
               private void toggle(String label, String key, boolean def) {
+                  groupKeys.add(key);
                   Switch s = new Switch(this);
                   s.setText(label);
                   s.setTextSize(16);
                   s.setTextColor(Color.WHITE);
                   s.setPadding(0, dp(10), 0, dp(10));
                   s.setChecked(prefs.getBoolean(key, def));
-                  s.setOnCheckedChangeListener((v, on) -> prefs.edit().putBoolean(key, on).apply());
+                  s.setOnCheckedChangeListener((v, on) -> {
+                      prefs.edit().putBoolean(key, on).apply();
+                      tick();
+                  });
                   card.addView(s);
               }
 
               private void slider(String label, String key, int min, int max, int def) {
+                  groupKeys.add(key);
                   int now = prefs.getInt(key, def);
                   TextView t = text(label + ": " + now, 16);
                   t.setPadding(0, dp(8), 0, 0);
@@ -320,6 +418,7 @@ jobs:
                       public void onProgressChanged(SeekBar bar, int p, boolean user) {
                           t.setText(label + ": " + (p + min));
                           prefs.edit().putInt(key, p + min).apply();
+                          if (user) tick();
                       }
                       public void onStartTrackingTouch(SeekBar bar) { }
                       public void onStopTrackingTouch(SeekBar bar) { }
@@ -328,12 +427,193 @@ jobs:
               }
 
               private void choice(String label, String key, String[] options) {
+                  groupKeys.add(key);
                   TextView b = pill(label + ": " + options[prefs.getInt(key, 0)]);
                   b.setOnClickListener(v -> {
                       int n = (prefs.getInt(key, 0) + 1) % options.length;
                       prefs.edit().putInt(key, n).apply();
                       b.setText(label + ": " + options[n]);
+                      tick();
                   });
+              }
+
+              private Set<String> set(String key) {
+                  return new HashSet<>(prefs.getStringSet(key, new HashSet<String>()));
+              }
+
+              private EditText input(String hint) {
+                  EditText e = new EditText(this);
+                  e.setHint(hint);
+                  e.setSingleLine(true);
+                  e.setTextColor(Color.WHITE);
+                  e.setHintTextColor(0x99FFFFFF);
+                  card.addView(e);
+                  return e;
+              }
+
+              private void entry(String label, String key, String value) {
+                  pill(label + "   ✕").setOnClickListener(v -> {
+                      Set<String> s = set(key);
+                      s.remove(value);
+                      prefs.edit().putStringSet(key, s).apply();
+                      redraw();
+                  });
+              }
+
+              private void dictionary() {
+                  groupKeys.add("dict");
+                  groupKeys.add("learned");
+                  EditText word = input("New word");
+                  button("Add word", () -> {
+                      String w = word.getText().toString().trim();
+                      if (w.isEmpty()) return;
+                      Set<String> s = set("dict");
+                      s.add(w);
+                      prefs.edit().putStringSet("dict", s).apply();
+                      redraw();
+                  });
+                  List<String> all = new ArrayList<>(set("dict"));
+                  Collections.sort(all);
+                  for (String w : all) entry(w, "dict", w);
+              }
+
+              private void shortcuts() {
+                  groupKeys.add("shortcuts");
+                  EditText from = input("Shortcut (one word)");
+                  EditText to = input("Full text");
+                  button("Add shortcut", () -> {
+                      String a = from.getText().toString().trim().toLowerCase(Locale.ROOT);
+                      String b = to.getText().toString().trim();
+                      if (!a.matches("[\\p{L}']+") || b.isEmpty()) {
+                          Toast.makeText(this, "Use letters only for the shortcut",
+                              Toast.LENGTH_SHORT).show();
+                          return;
+                      }
+                      Set<String> s = set("shortcuts");
+                      for (Iterator<String> i = s.iterator(); i.hasNext(); )
+                          if (i.next().startsWith(a + "\t")) i.remove();
+                      s.add(a + "\t" + b);
+                      prefs.edit().putStringSet("shortcuts", s).apply();
+                      redraw();
+                  });
+                  List<String> all = new ArrayList<>(set("shortcuts"));
+                  Collections.sort(all);
+                  for (String line : all)
+                      entry(line.replace("\t", "  →  "), "shortcuts", line);
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request, result, data);
+                  if (request != PICK_FONT || result != RESULT_OK || data == null) return;
+                  Uri uri = data.getData();
+                  File temp = new File(getCacheDir(), "font.tmp");
+                  try (InputStream in = getContentResolver().openInputStream(uri);
+                       OutputStream out = new FileOutputStream(temp)) {
+                      byte[] buf = new byte[8192];
+                      int n, total = 0;
+                      while ((n = in.read(buf)) > 0) {
+                          total += n;
+                          if (total > 20_000_000) throw new IOException("too big");
+                          out.write(buf, 0, n);
+                      }
+                  } catch (IOException | RuntimeException e) {
+                      Toast.makeText(this, "Could not read that file", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  if (!isFont(temp) || !temp.renameTo(new File(getFilesDir(), "custom.ttf"))) {
+                      Toast.makeText(this, "That is not a font file", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  prefs.edit().putInt("font", 2).apply();
+                  redraw();
+              }
+
+              private boolean isFont(File f) {
+                  try (DataInputStream in = new DataInputStream(new FileInputStream(f))) {
+                      int tag = in.readInt();
+                      if (tag != 0x00010000 && tag != 0x4F54544F && tag != 0x74727565) return false;
+                      Typeface.createFromFile(f);
+                      return true;
+                  } catch (IOException | RuntimeException e) {
+                      return false;
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/zaq/keys/Emoji.java <<'EOF'
+          package com.zaq.keys;
+
+          import android.content.Context;
+          import android.graphics.Paint;
+          import java.io.*;
+          import java.util.*;
+
+          class Emoji {
+              static final String[] TABS = {"🕘", "😀", "👋", "🐶", "🍎", "🚗", "⚽", "💡", "❤", "🏁"};
+
+              static class Item {
+                  final String chars, name;
+                  final int group;
+                  final List<String> tones = new ArrayList<>();
+                  Item(String chars, String name, int group) {
+                      this.chars = chars;
+                      this.name = name;
+                      this.group = group;
+                  }
+              }
+
+              final List<Item> all = new ArrayList<>();
+
+              Emoji(Context c) {
+                  Paint paint = new Paint();
+                  Map<String, Item> byName = new HashMap<>();
+                  String[] groups = {"Smileys", "People", "Animals", "Food", "Travel",
+                      "Activities", "Objects", "Symbols", "Flags"};
+                  int group = 0;
+                  try (BufferedReader in = new BufferedReader(
+                          new InputStreamReader(c.getAssets().open("emoji.txt"), "UTF-8"))) {
+                      String line;
+                      while ((line = in.readLine()) != null) {
+                          if (line.startsWith("# group:")) {
+                              group = 0;
+                              for (int i = 0; i < groups.length; i++)
+                                  if (line.substring(8).trim().startsWith(groups[i])) group = i + 1;
+                              continue;
+                          }
+                          int hash = line.indexOf('#');
+                          if (group == 0 || hash < 1 || !line.contains("; fully-qualified")) continue;
+                          String[] part = line.substring(hash + 2).split(" ", 3);
+                          if (part.length < 3 || !paint.hasGlyph(part[0])) continue;
+                          String name = part[2].toLowerCase(Locale.ROOT);
+                          if (name.contains("skin tone")) {
+                              int colon = name.indexOf(':');
+                              Item base = byName.get(colon > 0 ? name.substring(0, colon) : name);
+                              if (base != null && base.tones.size() < 5) base.tones.add(part[0]);
+                              continue;
+                          }
+                          Item item = new Item(part[0], name, group);
+                          byName.put(name, item);
+                          all.add(item);
+                      }
+                  } catch (IOException ignored) { }
+              }
+
+              List<String> search(String query, int limit) {
+                  List<String> out = new ArrayList<>();
+                  String q = query.trim().toLowerCase(Locale.ROOT);
+                  if (q.isEmpty()) return out;
+                  // whole-word starts first, then anywhere in the name
+                  for (Item i : all) {
+                      if (out.size() >= limit) return out;
+                      if ((" " + i.name).contains(" " + q)) out.add(i.chars);
+                  }
+                  for (Item i : all) {
+                      if (out.size() >= limit) return out;
+                      if (i.name.contains(q) && !out.contains(i.chars)) out.add(i.chars);
+                  }
+                  return out;
               }
           }
           EOF
@@ -353,6 +633,7 @@ jobs:
               private final Set<String> learned = new HashSet<>();
               private final Map<String, String> fixes = new HashMap<>();
               private final Map<String, String[]> next = new HashMap<>();
+              private final Map<String, String> shortcuts = new HashMap<>();
               final String lang;
 
               Engine(Context c, String lang) {
@@ -363,8 +644,26 @@ jobs:
                       while ((w = in.readLine()) != null) add(w.trim());
                   } catch (IOException ignored) { }
                   if (lang.equals("en")) english();
-                  learned.addAll(c.getSharedPreferences("zaq", 0)
-                      .getStringSet("learned", new HashSet<String>()));
+                  reload(c);
+              }
+
+              // personal dictionary and word shortcuts, set in the app
+              void reload(Context c) {
+                  learned.clear();
+                  shortcuts.clear();
+                  android.content.SharedPreferences p = c.getSharedPreferences("zaq", 0);
+                  learned.addAll(p.getStringSet("learned", new HashSet<String>()));
+                  for (String w : p.getStringSet("dict", new HashSet<String>()))
+                      learned.add(w.toLowerCase(Locale.ROOT));
+                  for (String line : p.getStringSet("shortcuts", new HashSet<String>())) {
+                      int tab = line.indexOf('\t');
+                      if (tab > 0) shortcuts.put(line.substring(0, tab).toLowerCase(Locale.ROOT),
+                          line.substring(tab + 1));
+                  }
+              }
+
+              String expand(String typed) {
+                  return shortcuts.get(typed.toLowerCase(Locale.ROOT));
               }
 
               private void english() {
@@ -458,8 +757,13 @@ jobs:
                   }
                   String f = fold(typed);
                   List<String> found = new ArrayList<>();
+                  String phrase = expand(typed);
+                  if (phrase != null) found.add(phrase);
+                  for (String mine : learned)
+                      if (found.size() < 2 && mine.length() > f.length() && fold(mine).startsWith(f))
+                          found.add(match(typed, mine));
                   String fix = correct(typed);
-                  if (fix != null) found.add(fix);
+                  if (fix != null && !found.contains(fix)) found.add(fix);
                   for (int i = 0; i < words.size() && found.size() < 3; i++) {
                       if (plain.get(i).length() > f.length() && plain.get(i).startsWith(f)) {
                           String m = match(typed, words.get(i));
@@ -490,7 +794,8 @@ jobs:
           class KeyboardView extends View {
               static final int CHAR = 0, SHIFT = 1, DEL = 2, MODE = 3, SPACE = 4, ENTER = 5,
                   EMOJI = 6, GLOBE = 7, MIC = 8, SYM = 9, SUG = 10, CLIP = 11, CLOSE = 12,
-                  PIN = 13, REMOVE = 14, MORE = 15;
+                  PIN = 13, REMOVE = 14, MORE = 15,
+                  SEARCH = 16, TAB = 17, RESULT = 18, SIDE = 19, FULL = 20;
 
               static class Key {
                   final RectF r;
@@ -511,14 +816,25 @@ jobs:
               private final List<PointF> path = new ArrayList<>();
               private final float d;
 
-              int page = 0; // 0 abc, 1 numbers, 2 symbols, 3 emoji, 4 clipboard
+              int page = 0; // 0 abc, 1 numbers, 2 symbols, 3 emoji, 4 clipboard, 5 emoji search
+              String query = "";
+              private Emoji emoji;
+              private Typeface face = Typeface.DEFAULT;
+              private float x0, kw0;           // left edge and width of the keys
+              private float scroll, maxScroll; // emoji grid
+              private final float[] groupAt = new float[10];
+              private List<String> results = new ArrayList<>();
+              private List<String> alts;       // long-press choices
+              private int altIndex;
+              private float altLeft, altCell, altTop;
               private String[] sug = {"", "", ""}, oldSug = {"", "", ""};
               private long fadeStart = 0;
               private String status = null;
 
               private Key down;
               private int pointer = -1;
-              private boolean held, gliding, seeking;
+              private boolean held, gliding, seeking, scrolling;
+              private float startScroll;
               private int clipStart = 0;
               private float startX, startY, lastX, lastY;
 
@@ -532,12 +848,14 @@ jobs:
               private float dp(float v) { return v * d; }
               private float rowH() { return dp(prefs.getInt("height", 52)); }
               private float barH() { return dp(48); }
-              private float toolH() { return dp(prefs.getBoolean("homebar", true) ? 68 : 50); }
+              private float toolH() {
+                  return dp((prefs.getBoolean("homebar", true) ? 68 : 50) + prefs.getInt("lift", 0));
+              }
 
               @Override
               protected void onMeasure(int w, int h) {
                   setMeasuredDimension(MeasureSpec.getSize(w),
-                      (int) (barH() + rowH() * 4 + toolH()));
+                      (int) (barH() + rowH() * (page == 5 ? 5 : 4) + toolH()));
               }
 
               @Override
@@ -548,6 +866,7 @@ jobs:
                   down = null;
                   pointer = -1;
                   held = gliding = seeking = false;
+                  alts = null;
                   path.clear();
               }
 
@@ -570,8 +889,28 @@ jobs:
                   invalidate();
               }
 
+              void loadStyle() {
+                  face = Typeface.DEFAULT;
+                  try {
+                      int choice = prefs.getInt("font", 0);
+                      java.io.File file = new java.io.File(getContext().getFilesDir(), "custom.ttf");
+                      if (choice == 0)
+                          face = Typeface.createFromAsset(getContext().getAssets(), "inter.ttf");
+                      else if (choice == 2 && file.exists()) face = Typeface.createFromFile(file);
+                  } catch (RuntimeException ignored) { }
+              }
+
               void show(int newPage) {
-                  if (newPage != page) clipStart = 0;
+                  if (newPage != page) {
+                      clipStart = 0;
+                      scroll = 0;
+                      alts = null;
+                  }
+                  if (newPage == 5 && page != 5) {
+                      query = "";
+                      results = new ArrayList<>();
+                  }
+                  if ((newPage == 3 || newPage == 5) && emoji == null) emoji = new Emoji(getContext());
                   page = newPage;
                   rebuild();
                   requestLayout();
@@ -581,54 +920,116 @@ jobs:
                   keys.add(new Key(type, text, x, y, w, h));
               }
 
+              void search(String q) {
+                  query = q;
+                  results = emoji.search(q, 8);
+                  rebuild();
+              }
+
+              private List<String> recent() {
+                  List<String> out = new ArrayList<>();
+                  for (String s : prefs.getString("recent", "").split(" "))
+                      if (!s.isEmpty()) out.add(s);
+                  return out;
+              }
+
+              void used(String e) {
+                  List<String> r = recent();
+                  r.remove(e);
+                  r.add(0, e);
+                  while (r.size() > 24) r.remove(r.size() - 1);
+                  StringBuilder b = new StringBuilder();
+                  for (String s : r) b.append(s).append(' ');
+                  prefs.edit().putString("recent", b.toString()).apply();
+              }
+
+              private float cellH() { return rowH() * 0.85f; }
+
+              private void addEmojiGrid() {
+                  float top = barH(), cw = kw0 / 8f, ch = cellH(), view = rowH() * 3;
+                  float y = 0;
+                  List<String> recents = recent();
+                  for (int g = 0; g < 10; g++) {
+                      groupAt[g] = y;
+                      int n = 0;
+                      if (g == 0) {
+                          for (String s : recents) { cell(s, n++, y, cw, ch, view); }
+                      } else {
+                          for (Emoji.Item item : emoji.all)
+                              if (item.group == g) cell(item.chars, n++, y, cw, ch, view);
+                      }
+                      y += (float) Math.ceil(n / 8f) * ch;
+                  }
+                  maxScroll = Math.max(0, y - view);
+              }
+
+              private void cell(String s, int n, float y, float cw, float ch, float view) {
+                  float cy = y + (n / 8) * ch - scroll;
+                  if (cy + ch > 0 && cy < view)
+                      add(CHAR, s, (n % 8) * cw, barH() + cy, cw, ch);
+              }
+
+              private float letterRows(float top) {
+                  float rh = rowH(), w = kw0, u = w / 10f;
+                  String[] rows = page == 1
+                      ? new String[]{"1234567890", "-/:;()₦&@\"", ".,?!'"}
+                      : page == 2
+                      ? new String[]{"[]{}#%^*+=", "_\\|~<>$€£•", ".,?!'"}
+                      : new String[]{"qwertyuiop", "asdfghjkl", "zxcvbnm"};
+                  boolean letters = page == 0 || page == 5;
+                  for (int i = 0; i < 3; i++) {
+                      String row = rows[i];
+                      float kw = u, x = (w - u * row.length()) / 2;
+                      if (i == 2) {
+                          if (!letters) kw = u * 1.4f;
+                          x = (w - kw * row.length()) / 2;
+                          add(letters ? SHIFT : SYM, page == 1 ? "#+=" : "123", 0, top + rh * 2,
+                              u * 1.35f, rh);
+                          add(DEL, "", w - u * 1.35f, top + rh * 2, u * 1.35f, rh);
+                      }
+                      for (int j = 0; j < row.length(); j++)
+                          add(CHAR, "" + row.charAt(j), x + j * kw, top + rh * i, kw, rh);
+                  }
+                  return top + rh * 3;
+              }
+
               void rebuild() {
                   keys.clear();
-                  float w = getWidth(), rh = rowH(), top = barH(), u = w / 10f;
+                  float w = getWidth(), rh = rowH(), top = barH();
                   if (w == 0) return;
-                  for (int i = 0; i < 3; i++) add(SUG, "" + i, i * w / 3, 0, w / 3, top);
-                  float y4 = top + rh * 3;
+                  int hand = prefs.getInt("hand", 0); // 0 off, 1 left, 2 right
+                  kw0 = w * Math.min(hand == 0 ? 100 : 84, prefs.getInt("width", 100)) / 100f;
+                  x0 = hand == 1 ? 0 : hand == 2 ? w - kw0 : (w - kw0) / 2;
+                  float u = kw0 / 10f, y4;
 
-                  if (page == 4) {
+                  if (page == 3) {
+                      add(SEARCH, "", 0, 0, kw0, top);
+                      addEmojiGrid();
+                      y4 = top + rh * 3;
+                      add(CLOSE, "ABC", 0, y4, u * 1.4f, rh);
+                      float tw = u * 7.4f / 10;
+                      for (int i = 0; i < 10; i++) add(TAB, "" + i, u * 1.4f + i * tw, y4, tw, rh);
+                      add(DEL, "", u * 8.8f, y4, u * 1.2f, rh);
+                  } else if (page == 4) {
                       if (clipStart >= ime.clips.size()) clipStart = 0;
                       for (int i = 0; i < 4 && clipStart + i < ime.clips.size(); i++) {
                           String n = "" + (clipStart + i);
-                          add(CLIP, n, 0, top + rh * i, w - u * 2.4f, rh);
-                          add(PIN, n, w - u * 2.4f, top + rh * i, u * 1.2f, rh);
-                          add(REMOVE, n, w - u * 1.2f, top + rh * i, u * 1.2f, rh);
+                          add(CLIP, n, 0, top + rh * i, kw0 - u * 2.4f, rh);
+                          add(PIN, n, kw0 - u * 2.4f, top + rh * i, u * 1.2f, rh);
+                          add(REMOVE, n, kw0 - u * 1.2f, top + rh * i, u * 1.2f, rh);
                       }
-                      add(CLOSE, "ABC", 0, y4, w / 2, rh);
-                      add(MORE, "More", w / 2, y4, w / 2, rh);
+                      y4 = top + rh * 3;
+                      add(CLOSE, "ABC", 0, y4 + rh * 0, kw0 / 2, rh);
+                      add(MORE, "More", kw0 / 2, y4, kw0 / 2, rh);
+                  } else if (page == 5) {
+                      add(CLOSE, "✕", kw0 - u * 1.4f, 0, u * 1.4f, top);
+                      for (int i = 0; i < results.size(); i++)
+                          add(RESULT, results.get(i), i * kw0 / 8, top, kw0 / 8, rh);
+                      y4 = letterRows(top + rh);
+                      add(SPACE, "", u * 2, y4, u * 6, rh);
                   } else {
-                      if (page == 3) {
-                          String[] rows = {"😀 😂 🤣 😊 😍 😘 😎 🤔", "😢 😭 😡 😴 🙄 😅 😉 🥺",
-                              "👍 👎 👏 🙏 💪 🔥 ❤️ 🎉"};
-                          for (int i = 0; i < 3; i++) {
-                              String[] e = rows[i].split(" ");
-                              float ew = (i == 2 ? w - u * 1.4f : w) / e.length;
-                              for (int j = 0; j < e.length; j++)
-                                  add(CHAR, e[j], j * ew, top + rh * i, ew, rh);
-                          }
-                          add(DEL, "", w - u * 1.4f, top + rh * 2, u * 1.4f, rh);
-                      } else {
-                          String[] rows = page == 0
-                              ? new String[]{"qwertyuiop", "asdfghjkl", "zxcvbnm"}
-                              : page == 1
-                              ? new String[]{"1234567890", "-/:;()₦&@\"", ".,?!'"}
-                              : new String[]{"[]{}#%^*+=", "_\\|~<>$€£•", ".,?!'"};
-                          for (int i = 0; i < 3; i++) {
-                              String row = rows[i];
-                              float kw = u, x = (w - u * row.length()) / 2;
-                              if (i == 2) {
-                                  if (page > 0) kw = u * 1.4f;
-                                  x = (w - kw * row.length()) / 2;
-                                  add(page == 0 ? SHIFT : SYM, page == 1 ? "#+=" : "123",
-                                      0, top + rh * 2, u * 1.35f, rh);
-                                  add(DEL, "", w - u * 1.35f, top + rh * 2, u * 1.35f, rh);
-                              }
-                              for (int j = 0; j < row.length(); j++)
-                                  add(CHAR, "" + row.charAt(j), x + j * kw, top + rh * i, kw, rh);
-                          }
-                      }
+                      for (int i = 0; i < 3; i++) add(SUG, "" + i, i * kw0 / 3, 0, kw0 / 3, top);
+                      y4 = letterRows(top);
                       add(MODE, page == 0 ? "123" : "ABC", 0, y4, u * 1.6f, rh);
                       float sx = u * 1.6f;
                       if (prefs.getBoolean("emojiKey", true)) {
@@ -638,10 +1039,19 @@ jobs:
                       add(SPACE, "", sx, y4, u * 7.55f - sx, rh);
                       add(ENTER, "", u * 7.55f, y4, u * 2.45f, rh);
                   }
-                  float ty = top + rh * 4;
-                  if (prefs.getBoolean("globeKey", true)) add(GLOBE, "", dp(12), ty, dp(60), dp(48));
+                  for (Key k : keys) k.r.offset(x0, 0);
+
+                  float ty = top + rh * (page == 5 ? 5 : 4);
+                  if (prefs.getBoolean("globeKey", true))
+                      keys.add(new Key(GLOBE, "", x0 + dp(12), ty, dp(60), dp(48)));
                   if (prefs.getBoolean("micKey", true))
-                      add(MIC, "", w - dp(72), ty, dp(60), dp(48));
+                      keys.add(new Key(MIC, "", x0 + kw0 - dp(72), ty, dp(60), dp(48)));
+                  float gap = w - kw0;
+                  if (hand != 0 && gap > dp(24)) {
+                      float gx = hand == 1 ? kw0 : 0;
+                      keys.add(new Key(SIDE, "", gx, top + rh, gap, rh));
+                      keys.add(new Key(FULL, "", gx, top + rh * 2, gap, rh));
+                  }
                   invalidate();
               }
 
@@ -662,6 +1072,7 @@ jobs:
                   p.setColor(color);
                   p.setTextSize(dp(size));
                   p.setTextAlign(Paint.Align.CENTER);
+                  p.setTypeface(face);
                   c.drawText(s, x, y - (p.ascent() + p.descent()) / 2, p);
               }
 
@@ -698,7 +1109,7 @@ jobs:
                   p.setColor(Color.argb(40 + glass, 255, 255, 255));
                   c.drawPath(panel, p);
 
-                  drawBar(c, w, ink);
+                  drawBar(c, ink);
 
                   for (Key k : keys) {
                       if (k.type == SUG) continue;
@@ -706,6 +1117,35 @@ jobs:
                       float cx = k.r.centerX(), cy = k.r.centerY();
                       if (k.type == GLOBE) { icon(c, GLOBE, cx, cy, ink); continue; }
                       if (k.type == MIC) { icon(c, MIC, cx, cy, ime.listening() ? accent() : ink); continue; }
+                      if (k.type == SIDE) {
+                          text(c, prefs.getInt("hand", 0) == 1 ? "›" : "‹", cx, cy, 30, ink);
+                          continue;
+                      }
+                      if (k.type == FULL) { text(c, "⤢", cx, cy, 22, ink); continue; }
+                      if (k.type == SEARCH) {
+                          RectF f = new RectF(k.r);
+                          f.inset(dp(10), dp(8));
+                          box(c, f, dp(16), Color.argb(50, 128, 128, 128));
+                          text(c, "🔍  Search emoji", cx, cy, 15, ink);
+                          continue;
+                      }
+                      if (k.type == TAB) {
+                          text(c, Emoji.TABS[Integer.parseInt(k.text)], cx, cy, 16, ink);
+                          continue;
+                      }
+                      if (page == 3 && k.type == CHAR) {
+                          c.save();
+                          c.clipRect(0, barH(), w, barH() + rowH() * 3);
+                          if (pressed) box(c, k.r, radius, Color.argb(70, 128, 128, 128));
+                          text(c, k.text, cx, cy, 28, ink);
+                          c.restore();
+                          continue;
+                      }
+                      if (k.type == RESULT) {
+                          if (pressed) box(c, k.r, radius, Color.argb(70, 128, 128, 128));
+                          text(c, k.text, cx, cy, 28, ink);
+                          continue;
+                      }
 
                       RectF f = new RectF(k.r);
                       f.inset(dp(3), dp(5));
@@ -714,6 +1154,7 @@ jobs:
                           ? Color.argb(special ? 38 : 70 + (100 - glass) / 3, 255, 255, 255)
                           : Color.argb(special ? 150 : 255 - glass / 2, 255, 255, 255);
                       if (k.type == ENTER && ime.actionKey()) fill = accent();
+                      if (k.type == SHIFT && ime.shift == 2) fill = Color.WHITE;
                       if (pressed) fill = night ? Color.argb(130, 255, 255, 255)
                                                 : Color.rgb(188, 193, 204);
                       RectF shadow = new RectF(f);
@@ -723,9 +1164,12 @@ jobs:
 
                       if (seeking) continue;
                       if (k.type == CHAR) {
-                          String s = page == 0 && ime.shift > 0
-                              ? k.text.toUpperCase(Locale.ROOT) : k.text;
+                          String s = page == 0 && ime.shift > 0 ? k.text.toUpperCase(Locale.ROOT) : k.text;
                           text(c, s, cx, cy, prefs.getInt("letter", 23), ink);
+                          int top = "qwertyuiop".indexOf(k.text);
+                          if (page == 0 && top >= 0 && prefs.getBoolean("hints", true))
+                              text(c, "" + "1234567890".charAt(top), f.right - dp(7), f.top + dp(9), 9,
+                                  (ink & 0x00FFFFFF) | 0x80000000);
                       } else if (k.type == CLIP) {
                           int i = Integer.parseInt(k.text);
                           if (i < ime.clips.size()) {
@@ -734,7 +1178,8 @@ jobs:
                               text(c, s, cx, cy, 16, ink);
                           }
                       } else if (k.type == SHIFT || k.type == DEL || k.type == EMOJI) {
-                          icon(c, k.type, cx, cy, ink);
+                          icon(c, k.type, cx, cy,
+                              k.type == SHIFT && ime.shift == 2 ? Color.BLACK : ink);
                       } else if (k.type == ENTER) {
                           icon(c, ENTER, cx, cy, ime.actionKey() ? Color.WHITE : ink);
                       } else if (k.type == PIN || k.type == REMOVE) {
@@ -743,7 +1188,7 @@ jobs:
                           icon(c, k.type, cx, cy, k.type == PIN && pinned ? accent() : ink);
                       } else if (k.type == SPACE) {
                           if (prefs.getBoolean("spaceA", true))
-                              text(c, "A", f.left + dp(11), f.bottom - dp(11), 11,
+                              text(c, "A", f.right - dp(11), f.bottom - dp(11), 11,
                                   (ink & 0x00FFFFFF) | 0x99000000);
                       } else {
                           text(c, k.text, cx, cy, 17, ink);
@@ -751,7 +1196,7 @@ jobs:
                   }
 
                   if (page == 4 && ime.clips.isEmpty())
-                      text(c, "Copy something and it shows here", w / 2, barH() + rowH(), 15, ink);
+                      text(c, "Copy something and it shows here", x0 + kw0 / 2, barH() + rowH(), 15, ink);
 
                   if (gliding && path.size() > 1) {
                       p.setStyle(Paint.Style.STROKE);
@@ -767,12 +1212,24 @@ jobs:
                       p.setAlpha(255);
                   }
 
-                  if (down != null && down.type == CHAR && !gliding && page != 3
+                  if (alts != null) {
+                      RectF all = new RectF(altLeft - dp(4), altTop,
+                          altLeft + altCell * alts.size() + dp(4), altTop + rowH());
+                      box(c, all, dp(14), night ? Color.rgb(92, 94, 102) : Color.WHITE);
+                      for (int i = 0; i < alts.size(); i++) {
+                          RectF one = new RectF(altLeft + i * altCell, altTop + dp(4),
+                              altLeft + (i + 1) * altCell, altTop + rowH() - dp(4));
+                          if (i == altIndex) box(c, one, dp(10), accent());
+                          text(c, alts.get(i), one.centerX(), one.centerY(), 23,
+                              i == altIndex ? Color.WHITE : ink);
+                      }
+                  } else if (down != null && down.type == CHAR && !gliding && page != 3
                           && prefs.getBoolean("popup", true)) {
                       RectF f = new RectF(down.r.left - dp(6), down.r.top - rowH(),
                           down.r.right + dp(6), down.r.top + dp(4));
                       if (f.left < 0) f.offset(-f.left, 0);
                       if (f.right > w) f.offset(w - f.right, 0);
+                      if (f.top < 0) f.offset(0, -f.top);
                       box(c, f, dp(14), night ? Color.rgb(112, 114, 122) : Color.WHITE);
                       text(c, page == 0 && ime.shift > 0
                           ? down.text.toUpperCase(Locale.ROOT) : down.text,
@@ -785,33 +1242,47 @@ jobs:
                   }
               }
 
-              private void drawBar(Canvas c, float w, int ink) {
-                  float y = barH() / 2;
-                  if (status != null) { text(c, status, w / 2, y, 16, ink); return; }
+              private void drawBar(Canvas c, int ink) {
+                  float y = barH() / 2, mid = x0 + kw0 / 2;
+                  if (status != null) { text(c, status, mid, y, 16, ink); return; }
+                  if (page == 5) {
+                      text(c, query.isEmpty() ? "🔍  Type to search emoji" : "🔍  " + query,
+                          mid, y, 16, ink);
+                      return;
+                  }
+                  if (page == 3 || page == 4) return;
                   float t = prefs.getBoolean("animate", true) ? Math.min(1f,
-                      (SystemClock.uptimeMillis() - fadeStart) / (float) prefs.getInt("animMs", 260))
+                      (SystemClock.uptimeMillis() - fadeStart) / (float) prefs.getInt("animMs", 220))
                       : 1f;
                   float ease = 1 - (1 - t) * (1 - t) * (1 - t);
+                  float amount = prefs.getInt("scaleAmt", 8) / 100f;
                   int base = ink & 0x00FFFFFF;
-                  c.save();
-                  c.clipRect(0, 0, w, barH());
                   for (int i = 0; i < 3; i++) {
-                      float x = w * (2 * i + 1) / 6;
+                      float x = x0 + kw0 * (2 * i + 1) / 6;
                       if (oldSug[i].equals(sug[i])) {
-                          text(c, sug[i], x, y, 16, base | 0xFF000000);
+                          word(c, sug[i], x, y, 1f, base | 0xFF000000);
                           continue;
                       }
-                      // old word drifts up and out, new word rises from below
-                      if (t < 1f) text(c, oldSug[i], x, y - dp(8) * ease, 16,
+                      // the old word fades as it grows; the new one scales out to full size
+                      if (t < 1f) word(c, oldSug[i], x, y, 1f + amount * ease,
                           base | ((int) (255 * (1 - ease)) << 24));
-                      text(c, sug[i], x, y + dp(14) * (1 - ease), 16,
+                      word(c, sug[i], x, y, 1f - amount * (1 - ease),
                           base | ((int) (255 * ease) << 24));
                   }
-                  c.restore();
                   p.setColor(Color.argb(60, 128, 128, 128));
-                  c.drawRect(w / 3, dp(12), w / 3 + dp(1), barH() - dp(12), p);
-                  c.drawRect(2 * w / 3, dp(12), 2 * w / 3 + dp(1), barH() - dp(12), p);
+                  for (int i = 1; i < 3; i++) {
+                      float x = x0 + i * kw0 / 3;
+                      c.drawRect(x, dp(12), x + dp(1), barH() - dp(12), p);
+                  }
                   if (t < 1f) postInvalidateOnAnimation();
+              }
+
+              private void word(Canvas c, String s, float x, float y, float scale, int color) {
+                  if (s.length() > 16) s = s.substring(0, 15) + "…";
+                  c.save();
+                  c.scale(scale, scale, x, y);
+                  text(c, s, x, y, 16, color);
+                  c.restore();
               }
 
               private void icon(Canvas c, int type, float x, float y, int color) {
@@ -874,6 +1345,8 @@ jobs:
                   Key best = null;
                   float bd = Float.MAX_VALUE;
                   for (Key k : keys) {
+                      if (page == 3 && k.type == CHAR
+                              && (y < barH() || y > barH() + rowH() * 3)) continue;
                       float dx = Math.max(Math.max(k.r.left - x, x - k.r.right), 0);
                       float dy = Math.max(Math.max(k.r.top - y, y - k.r.bottom), 0);
                       float dist = dx * dx + dy * dy;
@@ -882,28 +1355,93 @@ jobs:
                   return best;
               }
 
+              private int repeats;
               private final Runnable repeat = new Runnable() {
                   public void run() {
-                      ime.delete();
-                      handler.postDelayed(this, 55);
+                      // whole words after holding for a while
+                      if (++repeats > 20) {
+                          ime.deleteWord();
+                          handler.postDelayed(this, 180);
+                      } else {
+                          ime.delete();
+                          handler.postDelayed(this, 55);
+                      }
                   }
               };
 
+              private static final Map<String, String> ALTS = new HashMap<>();
+              static {
+                  String[] a = {
+                      "q","1", "w","2", "e","3 é è ê ë ē", "r","4", "t","5", "y","6 ÿ",
+                      "u","7 ú ù û ü ū", "i","8 í ì î ï ī", "o","9 ó ò ô ö õ ø ọ", "p","0",
+                      "a","á à â ä ã å æ", "s","ß ś š ṣ", "n","ñ ń", "c","ç ć č", "z","ž ź ż",
+                      "0","° ⁰ ∅", "1","¹ ½ ⅓ ¼", "2","² ⅔", "3","³ ¾", "4","⁴", "5","⁵ ⅝",
+                      "-","– — •", "/","\\ ÷", ":","∶", ";","…", "(","[ { <", ")","] } >",
+                      "₦","$ € £ ¥ ₵ ₹ ¢", "$","₦ € £ ¥ ₵ ₹ ¢", "&","§", "@","© ® ™",
+                      "\"","“ ” „ « »", ".","… · •", ",","‚ ;", "?","¿ ‽", "!","¡ ‼",
+                      "'","‘ ’ ` ′", "%","‰", "#","№", "=","≠ ≈ ≡", "+","± ∓", "*","× ★ †",
+                      "<","≤ « ‹ ←", ">","≥ » › →", "^","↑ ↓", "•","○ ● ◦ ▪", "|","¦",
+                      "~","≈", "_","‾", "€","₦ $ £", "£","₦ $ €"};
+                  for (int i = 0; i < a.length; i += 2) ALTS.put(a[i], a[i + 1]);
+              }
+
+              private boolean openAlts() {
+                  List<String> list = new ArrayList<>();
+                  if (page == 3) {
+                      for (Emoji.Item item : emoji.all)
+                          if (item.chars.equals(down.text) && !item.tones.isEmpty()) {
+                              list.add(item.chars);
+                              list.addAll(item.tones);
+                          }
+                  } else {
+                      String a = ALTS.get(down.text);
+                      if (a != null) {
+                          boolean upper = page == 0 && ime.shift > 0;
+                          for (String s : a.split(" "))
+                              list.add(upper && !s.equals("ß") ? s.toUpperCase(Locale.ROOT) : s);
+                      }
+                  }
+                  if (list.isEmpty()) return false;
+                  altCell = Math.max(down.r.width(), dp(36));
+                  altCell = Math.min(altCell, (getWidth() - dp(8)) / (float) list.size());
+                  altLeft = down.r.left;
+                  altIndex = 0;
+                  if (altLeft + altCell * list.size() > getWidth() - dp(4)) {
+                      // near the right edge the list opens to the left
+                      Collections.reverse(list);
+                      altIndex = list.size() - 1;
+                      altLeft = down.r.right - altCell * list.size();
+                  }
+                  altLeft = Math.max(dp(4), altLeft);
+                  altTop = Math.max(0, down.r.top - rowH());
+                  alts = list;
+                  return true;
+              }
+
               private final Runnable longPress = new Runnable() {
                   public void run() {
-                  if (down == null || gliding) return;
-                  if (down.type == SPACE && prefs.getBoolean("seek", true)) {
-                      seeking = true;
-                      ime.buzz();
-                  } else if (down.type == ENTER && prefs.getBoolean("clipHold", true)) {
-                      held = true;
-                      ime.buzz();
-                      ime.openClipboard();
-                  } else if (down.type == GLOBE) {
-                      held = true;
-                      ime.openSettings();
-                  }
-                  invalidate();
+                      if (down == null || gliding) return;
+                      if (down.type == CHAR) {
+                          if (openAlts()) {
+                              held = true;
+                              ime.buzz();
+                          }
+                      } else if (down.type == SHIFT) {
+                          held = true;
+                          ime.buzz();
+                          ime.lockShift();
+                      } else if (down.type == SPACE && page != 5 && prefs.getBoolean("seek", true)) {
+                          seeking = true;
+                          ime.buzz();
+                      } else if (down.type == ENTER && prefs.getBoolean("clipHold", true)) {
+                          held = true;
+                          ime.buzz();
+                          ime.openClipboard();
+                      } else if (down.type == GLOBE) {
+                          held = true;
+                          ime.openSettings();
+                      }
+                      invalidate();
                   }
               };
 
@@ -930,13 +1468,17 @@ jobs:
 
               private void press(float x, float y) {
                   down = find(x, y);
+                  alts = null;
+                  repeats = 0;
+                  scrolling = false;
+                  startScroll = scroll;
                   held = gliding = seeking = false;
                   startX = lastX = x;
                   startY = lastY = y;
                   path.clear();
                   path.add(new PointF(x, y));
                   if (down == null) return;
-                  if (down.type != SUG) ime.feedback(down.type);
+                  if (down.type != SUG && !(page == 3 && down.type == CHAR)) ime.feedback(down.type);
                   if (down.type == DEL) {
                       ime.delete();
                       handler.postDelayed(repeat, 400);
@@ -946,6 +1488,21 @@ jobs:
               }
 
               private void move(float x, float y) {
+                  if (alts != null) {
+                      if (Math.abs(x - startX) > dp(8))
+                          altIndex = Math.max(0, Math.min(alts.size() - 1,
+                              (int) ((x - altLeft) / altCell)));
+                      return;
+                  }
+                  if (page == 3 && (scrolling || (down.type == CHAR && Math.abs(y - startY) > dp(8)))) {
+                      scrolling = true;
+                      handler.removeCallbacks(longPress);
+                      scroll = Math.max(0, Math.min(maxScroll, startScroll + startY - y));
+                      Key keep = down;
+                      rebuild();
+                      down = keep;
+                      return;
+                  }
                   if (seeking) {
                       while (Math.abs(x - lastX) > dp(9)) {
                           int dir = x > lastX ? 1 : -1;
@@ -957,7 +1514,7 @@ jobs:
                           ime.cursor(0, dir);
                           lastY += dir * dp(26);
                       }
-                  } else if (down.type == SPACE && prefs.getBoolean("seek", true)
+                  } else if (down.type == SPACE && page != 5 && prefs.getBoolean("seek", true)
                           && Math.abs(x - startX) > dp(18)) {
                       handler.removeCallbacks(longPress);
                       seeking = true;
@@ -976,13 +1533,31 @@ jobs:
                   handler.removeCallbacks(repeat);
                   Key k = down;
                   down = null;
-                  if (gliding) {
+                  if (alts != null) {
+                      String choice = alts.get(altIndex);
+                      alts = null;
+                      ime.alternate(choice);
+                  } else if (scrolling) {
+                      scrolling = false;
+                  } else if (gliding) {
                       String word = glideWord();
                       gliding = false;
                       if (word != null) ime.glide(word);
                   } else if (!held && !seeking && k.type != DEL) {
                       if (k.type == SUG) ime.pick(sug[Integer.parseInt(k.text)]);
-                      else ime.tap(k.type, k.text);
+                      else if (k.type == TAB) {
+                          scroll = Math.min(maxScroll, groupAt[Integer.parseInt(k.text)]);
+                          rebuild();
+                      } else if (k.type == SIDE) {
+                          prefs.edit().putInt("hand", prefs.getInt("hand", 0) == 1 ? 2 : 1).apply();
+                          rebuild();
+                      } else if (k.type == FULL) {
+                          prefs.edit().putInt("hand", 0).apply();
+                          rebuild();
+                      } else {
+                          if (page == 3 && k.type == CHAR) ime.feedback(k.type);
+                          ime.tap(k.type, k.text);
+                      }
                   }
                   seeking = false;
                   path.clear();
@@ -1016,9 +1591,9 @@ jobs:
 
               private String glideWord() {
                   Map<Character, PointF> at = new HashMap<>();
-                  float kw = getWidth() / 10f;
+                  float kw = kw0 / 10f;
                   for (Key k : keys)
-                      if (k.type == CHAR) at.put(k.text.charAt(0),
+                      if (k.type == CHAR && k.text.length() == 1) at.put(k.text.charAt(0),
                           new PointF(k.r.centerX(), k.r.centerY()));
                   PointF first = path.get(0), last = path.get(path.size() - 1);
                   PointF[] drawn = resample(path, 32);
@@ -1124,6 +1699,7 @@ jobs:
               @Override
               public View onCreateInputView() {
                   view = new KeyboardView(this);
+                  view.loadStyle();
                   return view;
               }
 
@@ -1134,6 +1710,8 @@ jobs:
               public void onStartInputView(EditorInfo info, boolean restarting) {
                   super.onStartInputView(info, restarting);
                   view.reset();
+                  view.loadStyle();
+                  engine.reload(this);
                   applyBlur();
                   if (!languages().contains(engine.lang)) engine = new Engine(this, "en");
                   shift = 0;
@@ -1205,23 +1783,29 @@ jobs:
               }
 
               void tap(int type, String text) {
+                  if (view.page == 5 && searchKey(type, text)) return;
                   if (type == KeyboardView.CHAR) {
+                      if (view.page == 3) {
+                          emoji(text);
+                          return;
+                      }
                       character(view.page == 0 && shift > 0 ? text.toUpperCase(Locale.ROOT) : text);
                   } else if (type == KeyboardView.SPACE) {
                       space();
                   } else if (type == KeyboardView.SHIFT) {
-                      long now = SystemClock.uptimeMillis();
-                      shift = now - lastShift < 300 ? 2 : shift == 0 ? 1 : 0;
-                      lastShift = now;
-                      view.invalidate();
+                      toggleShift();
                   } else if (type == KeyboardView.MODE) {
                       view.show(view.page == 0 ? 1 : 0);
                   } else if (type == KeyboardView.SYM) {
                       view.show(view.page == 1 ? 2 : 1);
                   } else if (type == KeyboardView.EMOJI) {
                       view.show(3);
+                  } else if (type == KeyboardView.SEARCH) {
+                      shift = 0;
+                      view.show(5);
                   } else if (type == KeyboardView.CLOSE) {
                       view.show(0);
+                      refresh();
                   } else if (type == KeyboardView.CLIP) {
                       int i = Integer.parseInt(text);
                       InputConnection ic = getCurrentInputConnection();
@@ -1248,6 +1832,59 @@ jobs:
                   }
               }
 
+              // while searching emoji, typing goes into the search box
+              private boolean searchKey(int type, String text) {
+                  if (type == KeyboardView.CHAR) view.search(view.query + text);
+                  else if (type == KeyboardView.SPACE) view.search(view.query + " ");
+                  else if (type == KeyboardView.RESULT) emoji(text);
+                  else if (type == KeyboardView.CLOSE) view.show(3);
+                  else if (type == KeyboardView.SHIFT) return true;
+                  else return false;
+                  return true;
+              }
+
+              private void emoji(String e) {
+                  InputConnection ic = getCurrentInputConnection();
+                  if (ic != null) ic.commitText(e, 1);
+                  view.used(e);
+                  undoDone = null;
+              }
+
+              void alternate(String s) {
+                  if (view.page == 3) emoji(s);
+                  else if (view.page == 5) view.search(view.query + s);
+                  else character(s);
+              }
+
+              private void toggleShift() {
+                  long now = SystemClock.uptimeMillis();
+                  shift = now - lastShift < 300 ? 2 : shift == 0 ? 1 : 0;
+                  lastShift = now;
+                  view.invalidate();
+              }
+
+              void lockShift() {
+                  shift = shift == 2 ? 0 : 2;
+                  view.invalidate();
+              }
+
+              void deleteWord() {
+                  if (view.page == 5) {
+                      view.search("");
+                      return;
+                  }
+                  InputConnection ic = getCurrentInputConnection();
+                  if (ic == null) return;
+                  String s = before(64);
+                  int i = s.length();
+                  while (i > 0 && Character.isWhitespace(s.charAt(i - 1))) i--;
+                  while (i > 0 && !Character.isWhitespace(s.charAt(i - 1))) i--;
+                  if (s.length() > i) ic.deleteSurroundingText(s.length() - i, 0);
+                  else sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
+                  undoDone = null;
+                  refresh();
+              }
+
               private void character(String s) {
                   InputConnection ic = getCurrentInputConnection();
                   if (ic == null) return;
@@ -1271,10 +1908,11 @@ jobs:
 
               private void autocorrect(InputConnection ic, String end) {
                   undoDone = null;
-                  if (!on("correct") || !plain()) return;
+                  if (!plain()) return;
                   String typed = word();
                   if (typed.isEmpty()) return;
-                  String fix = engine.correct(typed);
+                  String fix = engine.expand(typed);
+                  if (fix == null && on("correct")) fix = engine.correct(typed);
                   if (fix == null) return;
                   ic.deleteSurroundingText(typed.length(), 0);
                   ic.commitText(fix, 1);
@@ -1305,6 +1943,11 @@ jobs:
               }
 
               void delete() {
+                  if (view.page == 5) {
+                      String q = view.query;
+                      if (!q.isEmpty()) view.search(q.substring(0, q.length() - 1));
+                      return;
+                  }
                   InputConnection ic = getCurrentInputConnection();
                   if (ic == null) return;
                   if (undoDone != null && before(undoDone.length()).equals(undoDone)) {
@@ -1477,87 +2120,4 @@ jobs:
                       shape.setColor(0x01000000);
                       shape.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
                       window.setBackgroundDrawable(shape);
-                      window.setBackgroundBlurRadius(prefs.getInt("blurRadius", 40));
-                  } else {
-                      window.setBackgroundDrawable(new ColorDrawable(0));
-                      window.setBackgroundBlurRadius(0);
-                  }
-              }
-
-              void pickKeyboard() {
-                  ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).showInputMethodPicker();
-              }
-
-              void feedback(int type) {
-                  if (on("sound")) {
-                      float v = prefs.getInt("volume", 50) / 100f;
-                      int id = type == KeyboardView.CHAR ? sTap
-                          : type == KeyboardView.DEL ? sDel : sMod;
-                      pool.play(id, v, v, 1, 0, 1f);
-                  }
-                  buzz();
-              }
-
-              void buzz() {
-                  if (!on("haptic")) return;
-                  Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
-                  if (v == null) return;
-                  int ms = prefs.getInt("buzz", 12);
-                  if (Build.VERSION.SDK_INT >= 26)
-                      v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
-                  else v.vibrate(ms);
-              }
-
-              private void stopSpeech() {
-                  if (speech != null) speech.destroy();
-                  speech = null;
-                  if (view != null) view.setStatus(null);
-              }
-
-              private void dictate() {
-                  if (speech != null) { stopSpeech(); return; }
-                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                          != PackageManager.PERMISSION_GRANTED) {
-                      startActivity(new Intent(this, MainActivity.class)
-                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-                      return;
-                  }
-                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                      pickKeyboard();
-                      return;
-                  }
-                  speech = SpeechRecognizer.createSpeechRecognizer(this);
-                  speech.setRecognitionListener(new RecognitionListener() {
-                      public void onResults(Bundle b) {
-                          ArrayList<String> r =
-                              b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-                          InputConnection ic = getCurrentInputConnection();
-                          if (ic != null && r != null && !r.isEmpty())
-                              ic.commitText(r.get(0) + " ", 1);
-                          stopSpeech();
-                      }
-                      public void onError(int error) { stopSpeech(); }
-                      public void onReadyForSpeech(Bundle b) { }
-                      public void onBeginningOfSpeech() { }
-                      public void onRmsChanged(float v) { }
-                      public void onBufferReceived(byte[] b) { }
-                      public void onEndOfSpeech() { }
-                      public void onPartialResults(Bundle b) { }
-                      public void onEvent(int t, Bundle b) { }
-                  });
-                  view.setStatus("Listening…  tap mic to stop");
-                  speech.startListening(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE, engine.lang)
-                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                          RecognizerIntent.LANGUAGE_MODEL_FREE_FORM));
-              }
-          }
-          EOF
-
-      - name: Build APK
-        run: gradle -p zaq :app:assembleDebug -Dorg.gradle.jvmargs=-Xmx2g
-
-      - uses: actions/upload-artifact@v6
-        with:
-          name: ZaqKeys-APK
-          path: zaq/app/build/outputs/apk/debug/app-debug.apk
+                      window.setBackgroundBlurRa
