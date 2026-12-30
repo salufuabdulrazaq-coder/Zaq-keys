@@ -110,8 +110,8 @@ jobs:
                   applicationId 'com.zaq.keys'
                   minSdk 24
                   targetSdk 34
-                  versionCode 7
-                  versionName '7.0'
+                  versionCode 8
+                  versionName '8.0'
               }
               signingConfigs {
                   debug {
@@ -225,7 +225,6 @@ jobs:
                       + "Do not use it for passwords or private details.");
                   note("Hold the emoji key on the keyboard to open the AI tools.");
                   choice("Service", "aiProvider", Ai.NAMES);
-                  choice("Rewrite style", "aiTone", new String[]{"Friendly", "Formal", "Shorter"});
                   choice("Translate to", "aiTarget", TARGETS);
                   ai();
                   reset();
@@ -910,7 +909,7 @@ jobs:
                           if (!found.contains(m)) found.add(m);
                       }
                   }
-                  out[0] = "\u201c" + typed + "\u201d";
+                  out[0] = "\u00ab" + typed + "\u00bb";
                   if (found.size() > 0) out[1] = found.get(0);
                   if (found.size() > 1) out[2] = found.get(1);
                   return out;
@@ -934,7 +933,7 @@ jobs:
           class KeyboardView extends View {
               static final int CHAR = 0, SHIFT = 1, DEL = 2, MODE = 3, SPACE = 4, ENTER = 5,
                   EMOJI = 6, GLOBE = 7, MIC = 8, SYM = 9, SUG = 10, CLIP = 11, CLOSE = 12,
-                  PIN = 13, REMOVE = 14, MORE = 15,
+                  PIN = 13, REMOVE = 14,
                   SEARCH = 16, TAB = 17, RESULT = 18, SIDE = 19, FULL = 20,
                   AI = 21, ACT = 22, PICK = 23, RETRY = 24;
 
@@ -979,7 +978,8 @@ jobs:
               private int pointer = -1;
               private boolean held, gliding, seeking, scrolling;
               private float startScroll;
-              private int clipStart = 0;
+              private boolean swiping;
+              private float swipeX;
               private float startX, startY, lastX, lastY;
 
               KeyboardView(KeysService ime) {
@@ -1010,6 +1010,7 @@ jobs:
                   down = null;
                   pointer = -1;
                   held = gliding = seeking = false;
+                  scrolling = swiping = false;
                   alts = null;
                   path.clear();
               }
@@ -1022,11 +1023,6 @@ jobs:
                   if (getWidth() > 0) rebuild();
               }
 
-              void nextClips() {
-                  clipStart += 3;
-                  if (clipStart >= ime.clips.size()) clipStart = 0;
-                  rebuild();
-              }
 
               void setStatus(String s) {
                   status = s;
@@ -1046,7 +1042,6 @@ jobs:
 
               void show(int newPage) {
                   if (newPage != page) {
-                      clipStart = 0;
                       scroll = 0;
                       alts = null;
                   }
@@ -1163,16 +1158,22 @@ jobs:
                       for (int i = 0; i < 10; i++) add(TAB, "" + i, u * 1.4f + i * tw, y4, tw, rh);
                       add(DEL, "", u * 8.8f, y4, u * 1.2f, rh);
                   } else if (page == 4) {
-                      if (clipStart >= ime.clips.size()) clipStart = 0;
-                      for (int i = 0; i < 3 && clipStart + i < ime.clips.size(); i++) {
-                          String n = "" + (clipStart + i);
-                          add(CLIP, n, 0, top + rh * i, kw0 - u * 2.4f, rh);
-                          add(PIN, n, kw0 - u * 2.4f, top + rh * i, u * 1.2f, rh);
-                          add(REMOVE, n, kw0 - u * 1.2f, top + rh * i, u * 1.2f, rh);
+                      float view = rh * 3;
+                      maxScroll = Math.max(0, ime.clips.size() * rh - view);
+                      scroll = Math.min(scroll, maxScroll);
+                      for (int i = 0; i < ime.clips.size(); i++) {
+                          float cy = i * rh - scroll;
+                          if (cy + rh > 0 && cy < view) add(CLIP, "" + i, 0, top + cy, kw0, rh);
                       }
                       y4 = top + rh * 3;
-                      add(CLOSE, "ABC", 0, y4 + rh * 0, kw0 / 2, rh);
-                      add(MORE, "More", kw0 / 2, y4, kw0 / 2, rh);
+                      add(CLOSE, "ABC", 0, y4, kw0, rh);
+                  } else if (page == 8) {
+                      String[] tones = {"Formal", "Simple", "Funny", "Friendly", "Confident"};
+                      for (int i = 0; i < 5; i++)
+                          add(ACT, tones[i], (i % 2) * kw0 / 2, top + (i / 2) * rh,
+                              i == 4 ? kw0 : kw0 / 2, rh);
+                      y4 = top + rh * 3;
+                      add(CLOSE, "Back", 0, y4, kw0, rh);
                   } else if (page == 6) {
                       String[] jobs = {"Fix grammar", "Rewrite", "Translate", "Reply ideas"};
                       for (int i = 0; i < 4; i++)
@@ -1296,7 +1297,14 @@ jobs:
                           continue;
                       }
                       if (k.type == TAB) {
-                          text(c, Emoji.TABS[Integer.parseInt(k.text)], cx, cy, 16, ink);
+                          int g = Integer.parseInt(k.text), now = 0;
+                          for (int i = 0; i < 10; i++) if (groupAt[i] <= scroll + 1) now = i;
+                          if (g == now) box(c, new RectF(cx - dp(13), cy - dp(13), cx + dp(13),
+                              cy + dp(13)), dp(13), (accent() & 0x00FFFFFF) | 0x40000000);
+                          c.save();
+                          c.scale(0.82f, 0.82f, cx, cy);
+                          icon(c, 40 + g, cx, cy, g == now ? accent() : faded(ink));
+                          c.restore();
                           continue;
                       }
                       if (page == 3 && k.type == CHAR) {
@@ -1313,8 +1321,11 @@ jobs:
                           continue;
                       }
 
-                      if (page == 4 || page == 6 || page == 7) {
+                      if (page == 4 || page >= 6) {
+                          c.save();
+                          if (k.type == CLIP) c.clipRect(0, barH(), w, barH() + rowH() * 3);
                           panel(c, k, pressed, night, ink);
+                          c.restore();
                           continue;
                       }
 
@@ -1430,10 +1441,12 @@ jobs:
                           mid, y, 16, ink);
                       return;
                   }
-                  if (page == 4 || page == 6 || page == 7) {
-                      String title = page == 4 ? "Clipboard" : page == 6 ? "Writing tools" : job;
+                  if (page == 4 || page >= 6) {
+                      String title = page == 4 ? "Clipboard" : page == 6 ? "Writing tools"
+                          : page == 8 ? "Rewrite" : job;
                       String sub = page == 4
-                          ? (ime.clips.isEmpty() ? "" : ime.clips.size() + " saved")
+                          ? (ime.clips.isEmpty() ? "" : "Swipe left to delete, hold to pin")
+                          : page == 8 ? "Choose a tone"
                           : page == 6 ? "Text is sent to " + Ai.NAMES[prefs.getInt("aiProvider", 0)]
                           : answers.isEmpty() ? "" : "Tap a result to use it";
                       text(c, title, mid, sub.isEmpty() ? y : y - dp(8), 16, ink);
@@ -1456,7 +1469,7 @@ jobs:
                       // the old word fades as it grows; the new one scales out to full size
                       if (t < 1f) word(c, oldSug[i], x, y, 1f + amount * ease,
                           base | ((int) (255 * (1 - ease)) << 24));
-                      word(c, sug[i], x, y, 1f - amount * (1 - ease),
+                      word(c, sug[i], x, y + dp(12) * (1 - ease), 1f - amount * (1 - ease),
                           base | ((int) (255 * ease) << 24));
                   }
                   p.setColor(Color.argb(60, 128, 128, 128));
@@ -1530,13 +1543,20 @@ jobs:
                   RectF f = new RectF(k.r);
                   f.inset(dp(4), dp(4));
                   float cx = f.centerX(), cy = f.centerY();
-                  int i = k.type == CLIP || k.type == PIN || k.type == REMOVE || k.type == PICK
-                      ? Integer.parseInt(k.text) : 0;
+                  int i = k.type == CLIP || k.type == PICK ? Integer.parseInt(k.text) : 0;
                   if (k.type == CLIP) {
                       if (i >= ime.clips.size()) return;
                       KeysService.Clip clip = ime.clips.get(i);
-                      RectF whole = new RectF(f.left, f.top, k.r.left + kw0 - dp(4), f.bottom);
-                      card(c, whole, pressed, night);
+                      float shift = swiping && k == down ? swipeX : 0;
+                      if (shift < 0) {
+                          // the delete icon fades in as the card slides away
+                          float amount = Math.min(1f, -shift / (kw0 * 0.35f));
+                          int red = Color.argb((int) (255 * amount), 255, 69, 58);
+                          icon(c, REMOVE, f.right - dp(24), cy, red);
+                          c.clipRect(0, f.top, f.right - dp(48) * amount, f.bottom);
+                          f.offset(shift, 0);
+                      }
+                      card(c, f, pressed && shift == 0, night);
                       float x = f.left + dp(14);
                       if (clip.pinned) {
                           box(c, new RectF(f.left + dp(6), f.top + dp(10), f.left + dp(9),
@@ -1546,19 +1566,24 @@ jobs:
                       String s = clip.text.replace('\n', ' ').trim();
                       p.setTypeface(face);
                       p.setTextSize(dp(15));
-                      int n = p.breakText(s, true, f.right - x - dp(10), null);
+                      int n = p.breakText(s, true, k.r.right - k.r.left - dp(36), null);
                       if (n < s.length()) s = s.substring(0, Math.max(0, n - 1)) + "…";
                       left(c, s, x, cy, 15, ink);
-                  } else if (k.type == PIN || k.type == REMOVE) {
-                      if (pressed) box(c, f, dp(14), Color.argb(50, 128, 128, 128));
-                      boolean pinned = i < ime.clips.size() && ime.clips.get(i).pinned;
-                      icon(c, k.type, cx, cy, k.type == PIN && pinned ? accent()
-                          : k.type == REMOVE ? Color.rgb(255, 69, 58) : faded(ink));
                   } else if (k.type == ACT) {
                       card(c, f, pressed, night);
+                      if (page == 8) {
+                          String[] hints = {"Formal", "Polite and professional", "Simple", "Easy words",
+                              "Funny", "Light and playful", "Friendly", "Warm and kind",
+                              "Confident", "Clear and direct"};
+                          text(c, k.text, cx, cy - dp(7), 15, ink);
+                          for (int h = 0; h < hints.length; h += 2)
+                              if (hints[h].equals(k.text))
+                                  text(c, hints[h + 1], cx, cy + dp(11), 11, faded(ink));
+                          return;
+                      }
                       int which = k.text.startsWith("Fix") ? 30 : k.text.equals("Rewrite") ? 31
                           : k.text.equals("Translate") ? GLOBE : 33;
-                      String hint = which == 30 ? "Spelling and grammar" : which == 31 ? "Change the tone"
+                      String hint = which == 30 ? "Spelling and grammar" : which == 31 ? "Choose a tone"
                           : which == GLOBE ? "To your language" : "From copied text";
                       icon(c, which, cx, cy - dp(18), accent());
                       text(c, k.text, cx, cy + dp(8), 15, ink);
@@ -1571,9 +1596,8 @@ jobs:
                       box(c, f, f.height() / 2, main ? accent()
                           : night ? Color.argb(pressed ? 90 : 46, 255, 255, 255)
                           : Color.argb(pressed ? 140 : 225, 255, 255, 255));
-                      String label = k.type == MORE ? "More" : k.text;
-                      int colour = main ? Color.WHITE
-                          : k.type == MORE && ime.clips.size() <= 3 ? faded(ink) : ink;
+                      String label = k.text;
+                      int colour = main ? Color.WHITE : ink;
                       text(c, label, cx, cy, 15, colour);
                   }
               }
@@ -1646,6 +1670,56 @@ jobs:
                       s.moveTo(-3, -8); s.lineTo(-10, -1); s.lineTo(-3, 6);
                       s.moveTo(-10, -1); s.lineTo(1, -1); s.cubicTo(7, -1, 10, 3, 10, 9);
                       c.drawPath(s, p);
+                  } else if (type == 40) { // recent
+                      c.drawCircle(0, 0, 10, p);
+                      s.moveTo(0, -5.5f); s.lineTo(0, 0); s.lineTo(4, 2.5f);
+                      c.drawPath(s, p);
+                  } else if (type == 41) { // smileys
+                      c.drawCircle(0, 0, 10, p);
+                      c.drawArc(new RectF(-5, -4, 5, 5.5f), 20, 140, false, p);
+                      c.drawPoint(-3.5f, -3, p);
+                      c.drawPoint(3.5f, -3, p);
+                  } else if (type == 42) { // people
+                      c.drawCircle(0, -5, 4.5f, p);
+                      c.drawArc(new RectF(-9, 2, 9, 18), 180, 180, false, p);
+                  } else if (type == 43) { // animals: paw
+                      c.drawOval(new RectF(-5.5f, 0, 5.5f, 9), p);
+                      c.drawCircle(-8.5f, -1, 2.2f, p);
+                      c.drawCircle(-3.5f, -7, 2.2f, p);
+                      c.drawCircle(3.5f, -7, 2.2f, p);
+                      c.drawCircle(8.5f, -1, 2.2f, p);
+                  } else if (type == 44) { // food: apple
+                      s.moveTo(0, -4); s.cubicTo(11, -10, 13, 8, 4, 10); s.lineTo(0, 8.5f);
+                      s.lineTo(-4, 10); s.cubicTo(-13, 8, -11, -10, 0, -4);
+                      s.moveTo(0, -4); s.lineTo(3, -10);
+                      c.drawPath(s, p);
+                  } else if (type == 45) { // travel: car
+                      s.moveTo(-10, 5); s.lineTo(-10, 0); s.lineTo(-6, -7); s.lineTo(6, -7);
+                      s.lineTo(10, 0); s.lineTo(10, 5); s.close();
+                      s.moveTo(-10, 0); s.lineTo(10, 0);
+                      c.drawPath(s, p);
+                      c.drawCircle(-5.5f, 7, 2, p);
+                      c.drawCircle(5.5f, 7, 2, p);
+                  } else if (type == 46) { // activities: ball
+                      c.drawCircle(0, 0, 10, p);
+                      c.drawLine(-10, 0, 10, 0, p);
+                      c.drawLine(0, -10, 0, 10, p);
+                      c.drawArc(new RectF(-16, -9, -4, 9), -60, 120, false, p);
+                      c.drawArc(new RectF(4, -9, 16, 9), 120, 120, false, p);
+                  } else if (type == 47) { // objects: bulb
+                      c.drawArc(new RectF(-7, -10, 7, 4), 140, 260, false, p);
+                      c.drawLine(-5, 2.5f, -3, 6, p);
+                      c.drawLine(5, 2.5f, 3, 6, p);
+                      c.drawLine(-3, 6, 3, 6, p);
+                      c.drawLine(-2, 10, 2, 10, p);
+                  } else if (type == 48) { // symbols: heart
+                      s.moveTo(0, 9); s.cubicTo(-16, -2, -6, -14, 0, -5);
+                      s.cubicTo(6, -14, 16, -2, 0, 9);
+                      c.drawPath(s, p);
+                  } else if (type == 49) { // flags
+                      s.moveTo(-7, 11); s.lineTo(-7, -10); s.lineTo(9, -10); s.lineTo(5, -4.5f);
+                      s.lineTo(9, 1); s.lineTo(-7, 1);
+                      c.drawPath(s, p);
                   } else if (type == CLIP) {
                       c.drawRoundRect(new RectF(-9, -10, 9, 12), 3, 3, p);
                       c.drawRoundRect(new RectF(-4.5f, -13, 4.5f, -7), 2, 2, p);
@@ -1664,7 +1738,7 @@ jobs:
                   Key best = null;
                   float bd = Float.MAX_VALUE;
                   for (Key k : keys) {
-                      if (page == 3 && k.type == CHAR
+                      if ((page == 3 && k.type == CHAR || page == 4 && k.type == CLIP)
                               && (y < barH() || y > barH() + rowH() * 3)) continue;
                       float dx = Math.max(Math.max(k.r.left - x, x - k.r.right), 0);
                       float dy = Math.max(Math.max(k.r.top - y, y - k.r.bottom), 0);
@@ -1752,6 +1826,10 @@ jobs:
                       } else if (down.type == SPACE && page != 5 && prefs.getBoolean("seek", true)) {
                           seeking = true;
                           ime.buzz();
+                      } else if (down.type == CLIP) {
+                          held = true;
+                          ime.buzz();
+                          ime.togglePin(Integer.parseInt(down.text));
                       } else if (down.type == EMOJI) {
                           held = true;
                           ime.buzz();
@@ -1794,6 +1872,8 @@ jobs:
                   alts = null;
                   repeats = 0;
                   scrolling = false;
+                  swiping = false;
+                  swipeX = 0;
                   startScroll = scroll;
                   held = gliding = seeking = false;
                   startX = lastX = x;
@@ -1801,7 +1881,8 @@ jobs:
                   path.clear();
                   path.add(new PointF(x, y));
                   if (down == null) return;
-                  if (down.type != SUG && !(page == 3 && down.type == CHAR)) ime.feedback(down.type);
+                  if (down.type != SUG && down.type != CLIP && !(page == 3 && down.type == CHAR))
+                      ime.feedback(down.type);
                   if (down.type == DEL) {
                       ime.delete();
                       handler.postDelayed(repeat, 400);
@@ -1815,6 +1896,24 @@ jobs:
                       if (Math.abs(x - startX) > dp(8))
                           altIndex = Math.max(0, Math.min(alts.size() - 1,
                               (int) ((x - altLeft) / altCell)));
+                      return;
+                  }
+                  if (page == 4 && down.type == CLIP) {
+                      if (held) return;
+                      float dx = x - startX, dy = y - startY;
+                      if (!scrolling && !swiping) {
+                          if (Math.abs(dy) > dp(8) && Math.abs(dy) > Math.abs(dx)) scrolling = true;
+                          else if (dx < -dp(8) && Math.abs(dx) > Math.abs(dy)) swiping = true;
+                          else if (Math.abs(dx) > dp(8)) held = true; // not a tap any more
+                          if (scrolling || swiping || held) handler.removeCallbacks(longPress);
+                      }
+                      if (swiping) swipeX = Math.min(0, dx);
+                      else if (scrolling) {
+                          scroll = Math.max(0, Math.min(maxScroll, startScroll - dy));
+                          Key keep = down;
+                          rebuild();
+                          down = keep;
+                      }
                       return;
                   }
                   if (page == 3 && (scrolling || (down.type == CHAR && Math.abs(y - startY) > dp(8)))) {
@@ -1860,6 +1959,10 @@ jobs:
                       String choice = alts.get(altIndex);
                       alts = null;
                       ime.alternate(choice);
+                  } else if (swiping) {
+                      swiping = false;
+                      if (-swipeX > kw0 * 0.35f) ime.removeClip(Integer.parseInt(k.text));
+                      swipeX = 0;
                   } else if (scrolling) {
                       scrolling = false;
                   } else if (gliding) {
@@ -1878,7 +1981,7 @@ jobs:
                           prefs.edit().putInt("hand", 0).apply();
                           rebuild();
                       } else {
-                          if (page == 3 && k.type == CHAR) ime.feedback(k.type);
+                          if (page == 3 && k.type == CHAR || k.type == CLIP) ime.feedback(k.type);
                           ime.tap(k.type, k.text);
                       }
                   }
@@ -2133,31 +2236,20 @@ jobs:
                       view.show(5);
                   } else if (type == KeyboardView.CLOSE) {
                       request++; // ignore any answer still on the way
-                      view.show(0);
+                      view.show(view.page == 8 ? 6 : 0);
                       refresh();
                   } else if (type == KeyboardView.CLIP) {
                       int i = Integer.parseInt(text);
                       InputConnection ic = getCurrentInputConnection();
                       if (ic != null && i < clips.size()) ic.commitText(clips.get(i).text, 1);
                       view.show(0);
-                  } else if (type == KeyboardView.PIN) {
-                      int i = Integer.parseInt(text);
-                      if (i < clips.size()) clips.get(i).pinned = !clips.get(i).pinned;
-                      saveClips();
-                      view.rebuild();
-                  } else if (type == KeyboardView.REMOVE) {
-                      int i = Integer.parseInt(text);
-                      if (i < clips.size()) clips.remove(i);
-                      saveClips();
-                      view.rebuild();
                   } else if (type == KeyboardView.ACT) {
-                      startAi(text);
+                      if (text.equals("Rewrite")) view.show(8);
+                      else startAi(text);
                   } else if (type == KeyboardView.RETRY) {
                       if (job != null) startAi(job);
                   } else if (type == KeyboardView.PICK) {
                       useAnswer(Integer.parseInt(text));
-                  } else if (type == KeyboardView.MORE) {
-                      view.nextClips();
                   } else if (type == KeyboardView.ENTER) {
                       enter();
                   } else if (type == KeyboardView.GLOBE) {
@@ -2304,7 +2396,7 @@ jobs:
                   InputConnection ic = getCurrentInputConnection();
                   if (ic == null || s.isEmpty()) return;
                   String typed = word();
-                  if (s.startsWith("\u201c")) {
+                  if (s.startsWith("\u00ab")) {
                       s = typed;
                       engine.learn(this, typed);
                   }
@@ -2381,7 +2473,7 @@ jobs:
                       clips.add(0, new Clip(t, false));
                       int loose = 0;
                       for (int i = 0; i < clips.size(); i++)
-                          if (!clips.get(i).pinned && ++loose > 12) clips.remove(i--);
+                          if (!clips.get(i).pinned && ++loose > 30) clips.remove(i--);
                       saveClips();
                   } catch (RuntimeException ignored) { }
               }
@@ -2411,6 +2503,21 @@ jobs:
                   else view.show(6);
               }
 
+              void togglePin(int i) {
+                  if (i >= clips.size()) return;
+                  clips.get(i).pinned = !clips.get(i).pinned;
+                  saveClips();
+                  view.rebuild();
+              }
+
+              void removeClip(int i) {
+                  if (i >= clips.size()) return;
+                  clips.remove(i);
+                  saveClips();
+                  buzz();
+                  view.rebuild();
+              }
+
               private boolean secret() {
               EditorInfo info = getCurrentInputEditorInfo();
               if (info == null) return true;
@@ -2425,11 +2532,20 @@ jobs:
 
           private List<String> answers = new ArrayList<>();
 
-          private void startAi(String what) {
+          private static String tone(String name) {
+                  if (name.equals("Formal")) return "formal, polite and professional";
+                  if (name.equals("Simple")) return "simple, using easy everyday words";
+                  if (name.equals("Funny")) return "funny and playful, without being rude";
+                  if (name.equals("Friendly")) return "warm and friendly";
+                  if (name.equals("Confident")) return "confident and direct";
+                  return null;
+              }
+
+              private void startAi(String what) {
               InputConnection ic = getCurrentInputConnection();
               if (ic == null || secret()) return;
               job = what;
-                  view.job = what;
+                  view.job = tone(what) == null ? what : what + " rewrite";
               answers = new ArrayList<>();
               final int provider = prefs.getInt("aiProvider", 0);
               final String key = getSharedPreferences("zaq_secret", 0).getString("key" + provider, "");
@@ -2467,10 +2583,8 @@ jobs:
               String task;
               if (what.equals("Fix grammar"))
                   task = "Correct the spelling, grammar and punctuation. Keep the meaning, tone and language.";
-              else if (what.equals("Rewrite")) {
-                  String[] tones = {"friendly", "formal", "shorter and clearer"};
-                  task = "Rewrite the text to be " + tones[prefs.getInt("aiTone", 0)]
-                      + ". Keep the meaning and language.";
+              else if (tone(what) != null) {
+                  task = "Rewrite the text to be " + tone(what) + ". Keep the meaning and language.";
               } else if (what.equals("Translate"))
                   task = "Translate the text into " + MainActivity.TARGETS[prefs.getInt("aiTarget", 0)] + ".";
               else
