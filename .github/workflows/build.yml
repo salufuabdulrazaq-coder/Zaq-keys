@@ -110,8 +110,8 @@ jobs:
                   applicationId 'com.zaq.keys'
                   minSdk 24
                   targetSdk 34
-                  versionCode 6
-                  versionName '6.0'
+                  versionCode 7
+                  versionName '7.0'
               }
               signingConfigs {
                   debug {
@@ -223,7 +223,7 @@ jobs:
                   section("AI assistant");
                   note("The text you work on is sent to the service you pick. "
                       + "Do not use it for passwords or private details.");
-                  toggle("✨ AI button", "aiKey", true);
+                  note("Hold the emoji key on the keyboard to open the AI tools.");
                   choice("Service", "aiProvider", Ai.NAMES);
                   choice("Rewrite style", "aiTone", new String[]{"Friendly", "Formal", "Shorter"});
                   choice("Translate to", "aiTarget", TARGETS);
@@ -262,9 +262,8 @@ jobs:
                   reset();
 
                   section("Keys");
-                  toggle("Number hints on top row", "hints", true);
                   toggle("\"A\" on space bar", "spaceA", true);
-                  toggle("Emoji key", "emojiKey", true);
+                  toggle("Emoji key (hold for AI)", "emojiKey", true);
                   toggle("Globe key", "globeKey", true);
                   toggle("Mic key", "micKey", true);
                   toggle("Home bar", "homebar", true);
@@ -372,7 +371,7 @@ jobs:
                           SharedPreferences.Editor e = prefs.edit();
                           for (String k : mine) e.remove(k);
                           e.apply();
-                          if (mine.contains("aiKey"))
+                          if (mine.contains("aiProvider"))
                               getSharedPreferences("zaq_secret", MODE_PRIVATE).edit().clear().apply();
                           if (mine.contains("font")) new File(getFilesDir(), "custom.ttf").delete();
                           redraw();
@@ -968,6 +967,7 @@ jobs:
               private List<String> results = new ArrayList<>();
               private List<String> answers = new ArrayList<>();
               private String note = "";
+              String job = "";
               private List<String> alts;       // long-press choices
               private int altIndex;
               private float altLeft, altCell, altTop;
@@ -1023,7 +1023,7 @@ jobs:
               }
 
               void nextClips() {
-                  clipStart += 4;
+                  clipStart += 3;
                   if (clipStart >= ime.clips.size()) clipStart = 0;
                   rebuild();
               }
@@ -1164,7 +1164,7 @@ jobs:
                       add(DEL, "", u * 8.8f, y4, u * 1.2f, rh);
                   } else if (page == 4) {
                       if (clipStart >= ime.clips.size()) clipStart = 0;
-                      for (int i = 0; i < 4 && clipStart + i < ime.clips.size(); i++) {
+                      for (int i = 0; i < 3 && clipStart + i < ime.clips.size(); i++) {
                           String n = "" + (clipStart + i);
                           add(CLIP, n, 0, top + rh * i, kw0 - u * 2.4f, rh);
                           add(PIN, n, kw0 - u * 2.4f, top + rh * i, u * 1.2f, rh);
@@ -1212,8 +1212,6 @@ jobs:
                       keys.add(new Key(GLOBE, "", x0 + dp(12), ty, dp(60), dp(48)));
                   if (prefs.getBoolean("micKey", true))
                       keys.add(new Key(MIC, "", x0 + kw0 - dp(72), ty, dp(60), dp(48)));
-                  if (page < 3 && prefs.getBoolean("aiKey", true))
-                      keys.add(new Key(AI, "", x0 + kw0 / 2 - dp(30), ty, dp(60), dp(48)));
                   float gap = w - kw0;
                   if (hand != 0 && gap > dp(24)) {
                       float gx = hand == 1 ? kw0 : 0;
@@ -1285,7 +1283,6 @@ jobs:
                       float cx = k.r.centerX(), cy = k.r.centerY();
                       if (k.type == GLOBE) { icon(c, GLOBE, cx, cy, ink); continue; }
                       if (k.type == MIC) { icon(c, MIC, cx, cy, ime.listening() ? accent() : ink); continue; }
-                      if (k.type == AI) { text(c, "✨", cx, cy, 22, ink); continue; }
                       if (k.type == SIDE) {
                           text(c, prefs.getInt("hand", 0) == 1 ? "›" : "‹", cx, cy, 30, ink);
                           continue;
@@ -1316,6 +1313,11 @@ jobs:
                           continue;
                       }
 
+                      if (page == 4 || page == 6 || page == 7) {
+                          panel(c, k, pressed, night, ink);
+                          continue;
+                      }
+
                       RectF f = new RectF(k.r);
                       f.inset(dp(3), dp(5));
                       boolean special = k.type != CHAR && k.type != SPACE && k.type != CLIP
@@ -1336,29 +1338,11 @@ jobs:
                       if (k.type == CHAR) {
                           String s = page == 0 && ime.shift > 0 ? k.text.toUpperCase(Locale.ROOT) : k.text;
                           text(c, s, cx, cy, prefs.getInt("letter", 23), ink);
-                          int top = "qwertyuiop".indexOf(k.text);
-                          if (page == 0 && top >= 0 && prefs.getBoolean("hints", true))
-                              text(c, "" + "1234567890".charAt(top), f.right - dp(7), f.top + dp(9), 9,
-                                  (ink & 0x00FFFFFF) | 0x80000000);
-                      } else if (k.type == PICK) {
-                          int i = Integer.parseInt(k.text);
-                          if (i < answers.size()) paragraph(c, answers.get(i), f, ink);
-                      } else if (k.type == CLIP) {
-                          int i = Integer.parseInt(k.text);
-                          if (i < ime.clips.size()) {
-                              String s = ime.clips.get(i).text.replace('\n', ' ');
-                              if (s.length() > 28) s = s.substring(0, 28) + "…";
-                              text(c, s, cx, cy, 16, ink);
-                          }
-                      } else if (k.type == SHIFT || k.type == DEL || k.type == EMOJI) {
+                          } else if (k.type == SHIFT || k.type == DEL || k.type == EMOJI) {
                           icon(c, k.type, cx, cy,
                               k.type == SHIFT && ime.shift == 2 ? Color.BLACK : ink);
                       } else if (k.type == ENTER) {
                           icon(c, ENTER, cx, cy, ime.actionKey() ? Color.WHITE : ink);
-                      } else if (k.type == PIN || k.type == REMOVE) {
-                          int i = Integer.parseInt(k.text);
-                          boolean pinned = i < ime.clips.size() && ime.clips.get(i).pinned;
-                          icon(c, k.type, cx, cy, k.type == PIN && pinned ? accent() : ink);
                       } else if (k.type == SPACE) {
                           if (prefs.getBoolean("spaceA", true))
                               text(c, "A", f.right - dp(11), f.bottom - dp(11), 11,
@@ -1368,11 +1352,31 @@ jobs:
                       }
                   }
 
-                  if (page == 7 && answers.isEmpty())
-                      text(c, note, x0 + kw0 / 2, barH() + rowH() * 1.5f, 16, ink);
+                  if (page == 7 && answers.isEmpty()) {
+                      float mid = x0 + kw0 / 2, y = barH() + rowH() * 1.5f;
+                      if (note.startsWith("Thinking")) {
+                          long now = SystemClock.uptimeMillis();
+                          p.setStyle(Paint.Style.FILL);
+                          for (int i = 0; i < 3; i++) {
+                              float wave = (float) Math.sin(now / 160.0 - i * 0.9);
+                              p.setColor(accent());
+                              p.setAlpha(150 + (int) (100 * wave));
+                              c.drawCircle(mid + (i - 1) * dp(20), y - dp(10), dp(5) + wave * dp(1.5f), p);
+                          }
+                          p.setAlpha(255);
+                          text(c, "Thinking…", mid, y + dp(22), 14, faded(ink));
+                          postInvalidateOnAnimation();
+                      } else {
+                          text(c, note, mid, y, 15, ink);
+                      }
+                  }
 
-                  if (page == 4 && ime.clips.isEmpty())
-                      text(c, "Copy something and it shows here", x0 + kw0 / 2, barH() + rowH(), 15, ink);
+                  if (page == 4 && ime.clips.isEmpty()) {
+                      float mid = x0 + kw0 / 2, y = barH() + rowH();
+                      icon(c, CLIP, mid, y, faded(ink));
+                      text(c, "Nothing copied yet", mid, y + dp(30), 16, ink);
+                      text(c, "Text you copy will show here", mid, y + dp(52), 13, faded(ink));
+                  }
 
                   if (gliding && path.size() > 1) {
                       p.setStyle(Paint.Style.STROKE);
@@ -1426,13 +1430,14 @@ jobs:
                           mid, y, 16, ink);
                       return;
                   }
-                  if (page == 6) {
-                      text(c, "✨ Your text goes to " + Ai.NAMES[prefs.getInt("aiProvider", 0)],
-                          mid, y, 14, ink);
-                      return;
-                  }
-                  if (page == 7) {
-                      text(c, answers.isEmpty() ? "✨" : "✨ Tap a result to use it", mid, y, 15, ink);
+                  if (page == 4 || page == 6 || page == 7) {
+                      String title = page == 4 ? "Clipboard" : page == 6 ? "Writing tools" : job;
+                      String sub = page == 4
+                          ? (ime.clips.isEmpty() ? "" : ime.clips.size() + " saved")
+                          : page == 6 ? "Text is sent to " + Ai.NAMES[prefs.getInt("aiProvider", 0)]
+                          : answers.isEmpty() ? "" : "Tap a result to use it";
+                      text(c, title, mid, sub.isEmpty() ? y : y - dp(8), 16, ink);
+                      if (!sub.isEmpty()) text(c, sub, mid, y + dp(12), 11, faded(ink));
                       return;
                   }
                   if (page == 3 || page == 4) return;
@@ -1466,7 +1471,7 @@ jobs:
               private void paragraph(Canvas c, String s, RectF f, int color) {
                   p.setTypeface(face);
                   p.setStyle(Paint.Style.FILL);
-                  float width = f.width() - dp(20), size = 17;
+                  float width = f.width() - dp(24), size = 17;
                   List<String> lines;
                   while (true) {
                       p.setTextSize(dp(size));
@@ -1493,8 +1498,83 @@ jobs:
                   }
                   float y = f.centerY() - (lines.size() - 1) * dp(size + 4) / 2f;
                   for (String line : lines) {
-                      text(c, line, f.centerX(), y, size, color);
+                      left(c, line, f.left + dp(12), y, size, color);
                       y += dp(size + 4);
+                  }
+              }
+
+              private int faded(int ink) { return (ink & 0x00FFFFFF) | 0x99000000; }
+
+              private void left(Canvas c, String s, float x, float y, float size, int color) {
+                  p.setStyle(Paint.Style.FILL);
+                  p.setColor(color);
+                  p.setTextSize(dp(size));
+                  p.setTypeface(face);
+                  p.setTextAlign(Paint.Align.LEFT);
+                  c.drawText(s, x, y - (p.ascent() + p.descent()) / 2, p);
+              }
+
+              private void card(Canvas c, RectF f, boolean pressed, boolean night) {
+                  float r = dp(16);
+                  int fill = night ? Color.argb(pressed ? 90 : 46, 255, 255, 255)
+                      : pressed ? Color.rgb(214, 218, 226) : Color.argb(225, 255, 255, 255);
+                  box(c, f, r, fill);
+                  p.setStyle(Paint.Style.STROKE);
+                  p.setStrokeWidth(dp(1));
+                  p.setColor(Color.argb(night ? 45 : 150, 255, 255, 255));
+                  c.drawRoundRect(f, r, r, p);
+              }
+
+              // the clipboard and AI pages
+              private void panel(Canvas c, Key k, boolean pressed, boolean night, int ink) {
+                  RectF f = new RectF(k.r);
+                  f.inset(dp(4), dp(4));
+                  float cx = f.centerX(), cy = f.centerY();
+                  int i = k.type == CLIP || k.type == PIN || k.type == REMOVE || k.type == PICK
+                      ? Integer.parseInt(k.text) : 0;
+                  if (k.type == CLIP) {
+                      if (i >= ime.clips.size()) return;
+                      KeysService.Clip clip = ime.clips.get(i);
+                      RectF whole = new RectF(f.left, f.top, k.r.left + kw0 - dp(4), f.bottom);
+                      card(c, whole, pressed, night);
+                      float x = f.left + dp(14);
+                      if (clip.pinned) {
+                          box(c, new RectF(f.left + dp(6), f.top + dp(10), f.left + dp(9),
+                              f.bottom - dp(10)), dp(2), accent());
+                          x += dp(4);
+                      }
+                      String s = clip.text.replace('\n', ' ').trim();
+                      p.setTypeface(face);
+                      p.setTextSize(dp(15));
+                      int n = p.breakText(s, true, f.right - x - dp(10), null);
+                      if (n < s.length()) s = s.substring(0, Math.max(0, n - 1)) + "…";
+                      left(c, s, x, cy, 15, ink);
+                  } else if (k.type == PIN || k.type == REMOVE) {
+                      if (pressed) box(c, f, dp(14), Color.argb(50, 128, 128, 128));
+                      boolean pinned = i < ime.clips.size() && ime.clips.get(i).pinned;
+                      icon(c, k.type, cx, cy, k.type == PIN && pinned ? accent()
+                          : k.type == REMOVE ? Color.rgb(255, 69, 58) : faded(ink));
+                  } else if (k.type == ACT) {
+                      card(c, f, pressed, night);
+                      int which = k.text.startsWith("Fix") ? 30 : k.text.equals("Rewrite") ? 31
+                          : k.text.equals("Translate") ? GLOBE : 33;
+                      String hint = which == 30 ? "Spelling and grammar" : which == 31 ? "Change the tone"
+                          : which == GLOBE ? "To your language" : "From copied text";
+                      icon(c, which, cx, cy - dp(18), accent());
+                      text(c, k.text, cx, cy + dp(8), 15, ink);
+                      text(c, hint, cx, cy + dp(26), 11, faded(ink));
+                  } else if (k.type == PICK) {
+                      card(c, f, pressed, night);
+                      if (i < answers.size()) paragraph(c, answers.get(i), f, ink);
+                  } else {
+                      boolean main = k.type == RETRY;
+                      box(c, f, f.height() / 2, main ? accent()
+                          : night ? Color.argb(pressed ? 90 : 46, 255, 255, 255)
+                          : Color.argb(pressed ? 140 : 225, 255, 255, 255));
+                      String label = k.type == MORE ? "More" : k.text;
+                      int colour = main ? Color.WHITE
+                          : k.type == MORE && ime.clips.size() <= 3 ? faded(ink) : ink;
+                      text(c, label, cx, cy, 15, colour);
                   }
               }
 
@@ -1553,6 +1633,24 @@ jobs:
                       s.lineTo(8, 3); s.lineTo(-8, 3); s.lineTo(-4, -1); s.lineTo(-4, -7); s.close();
                       c.drawPath(s, p);
                       c.drawLine(0, 3, 0, 11, p);
+                  } else if (type == 30) {
+                      c.drawCircle(0, 0, 10, p);
+                      s.moveTo(-4.5f, 0); s.lineTo(-1.5f, 3.5f); s.lineTo(5, -3.5f);
+                      c.drawPath(s, p);
+                  } else if (type == 31) {
+                      s.moveTo(-9, 9); s.lineTo(-7, 3); s.lineTo(5, -9); s.lineTo(9, -5);
+                      s.lineTo(-3, 7); s.close();
+                      c.drawPath(s, p);
+                      c.drawLine(2, -6, 6, -2, p);
+                  } else if (type == 33) {
+                      s.moveTo(-3, -8); s.lineTo(-10, -1); s.lineTo(-3, 6);
+                      s.moveTo(-10, -1); s.lineTo(1, -1); s.cubicTo(7, -1, 10, 3, 10, 9);
+                      c.drawPath(s, p);
+                  } else if (type == CLIP) {
+                      c.drawRoundRect(new RectF(-9, -10, 9, 12), 3, 3, p);
+                      c.drawRoundRect(new RectF(-4.5f, -13, 4.5f, -7), 2, 2, p);
+                      c.drawLine(-4, 0, 4, 0, p);
+                      c.drawLine(-4, 5, 4, 5, p);
                   } else if (type == REMOVE) {
                       s.moveTo(-7, -6); s.lineTo(-5, 10); s.lineTo(5, 10); s.lineTo(7, -6);
                       c.drawPath(s, p);
@@ -1654,6 +1752,10 @@ jobs:
                       } else if (down.type == SPACE && page != 5 && prefs.getBoolean("seek", true)) {
                           seeking = true;
                           ime.buzz();
+                      } else if (down.type == EMOJI) {
+                          held = true;
+                          ime.buzz();
+                          ime.openAi();
                       } else if (down.type == ENTER && prefs.getBoolean("clipHold", true)) {
                           held = true;
                           ime.buzz();
@@ -2048,9 +2150,6 @@ jobs:
                       if (i < clips.size()) clips.remove(i);
                       saveClips();
                       view.rebuild();
-                  } else if (type == KeyboardView.AI) {
-                      if (secret()) flash("AI is off in password fields");
-                      else view.show(6);
                   } else if (type == KeyboardView.ACT) {
                       startAi(text);
                   } else if (type == KeyboardView.RETRY) {
@@ -2307,6 +2406,11 @@ jobs:
                   prefs.edit().putString("clips", a.toString()).apply();
               }
 
+              void openAi() {
+                  if (secret()) flash("AI is off in password fields");
+                  else view.show(6);
+              }
+
               private boolean secret() {
               EditorInfo info = getCurrentInputEditorInfo();
               if (info == null) return true;
@@ -2325,6 +2429,7 @@ jobs:
               InputConnection ic = getCurrentInputConnection();
               if (ic == null || secret()) return;
               job = what;
+                  view.job = what;
               answers = new ArrayList<>();
               final int provider = prefs.getInt("aiProvider", 0);
               final String key = getSharedPreferences("zaq_secret", 0).getString("key" + provider, "");
