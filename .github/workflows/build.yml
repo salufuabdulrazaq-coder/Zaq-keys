@@ -31,6 +31,20 @@ jobs:
               -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
 
+      # Your own permanent key, kept in the repository's Actions secrets
+      - name: Use permanent key
+        env:
+          ZAQ_KEYSTORE: ${{ secrets.ZAQ_KEYSTORE }}
+        run: |
+          if [ -n "$ZAQ_KEYSTORE" ]; then
+            printf '%s' "$ZAQ_KEYSTORE" | tr -d '[:space:]' | base64 -d > keys/debug.keystore
+            keytool -list -keystore keys/debug.keystore -storepass android \
+              -alias androiddebugkey > /dev/null
+            echo "Signed with your permanent key"
+          else
+            echo "::warning::No ZAQ_KEYSTORE secret yet, so the temporary key is used"
+          fi
+
       - name: Create project
         run: |
           mkdir -p zaq/app/src/main/java/com/zaq/keys zaq/app/src/main/res/xml
@@ -110,8 +124,8 @@ jobs:
                   applicationId 'com.zaq.keys'
                   minSdk 24
                   targetSdk 34
-                  versionCode 13
-                  versionName '13.0'
+                  versionCode 14
+                  versionName '14.0'
               }
               signingConfigs {
                   debug {
@@ -191,7 +205,7 @@ jobs:
           public class MainActivity extends Activity {
               static final String[] TARGETS = {"English", "French", "Spanish", "Portuguese",
                   "German", "Arabic", "Yoruba", "Hausa", "Igbo", "Nigerian Pidgin"};
-              private static final int PICK_FONT = 7, PICK_PHOTO = 8;
+              private static final int PICK_FONT = 7, PICK_PHOTO = 8, SAVE_BACKUP = 9, OPEN_BACKUP = 10;
               private static final int BLUE = 0xFF2F86F6, GREY = 0xFF8E8E93, CARD = 0xFF1C1C1E,
                   LINE = 0xFF38383A;
               private SharedPreferences prefs;
@@ -504,6 +518,24 @@ jobs:
                       + "while a screen reader like this is on.");
                   action("Open accessibility settings", () ->
                       startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  header("Backup");
+                  card();
+                  note("Saves your settings, commands, shortcuts, dictionary, learned words and pinned "
+                      + "clips to one file. API keys, imported fonts and photos are not included. "
+                      + "Keep the file private.");
+                  action("Save a backup", () -> {
+                      Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                      i.setType("application/json");
+                      i.putExtra(Intent.EXTRA_TITLE, "zaq-keys-backup.json");
+                      startActivityForResult(i, SAVE_BACKUP);
+                  });
+                  action("Restore a backup", () -> {
+                      Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                      i.setType("*/*");
+                      startActivityForResult(i, OPEN_BACKUP);
+                  });
                   header("My commands");
                   card();
                   note("Save your own AI actions. They appear under My commands on the keyboard.");
@@ -511,6 +543,7 @@ jobs:
                   header("Clipboard and gestures");
                   card();
                   toggle("Save clipboard history", "clipSave", true);
+                  toggle("Delete unpinned clips after 1 hour", "clipExpire", true);
                   toggle("Offer copied text in the bar", "clipOffer", true);
                   toggle("Long-press return for clipboard", "clipHold", true);
                   toggle("Slide on space to move cursor", "seek", true);
@@ -523,7 +556,7 @@ jobs:
                   title("About", dp(16));
                   header("Zaq Keys");
                   card();
-                  note("Version 13.0");
+                  note("Version 14.0");
                   note("Your words, clipboard and settings stay on this phone. Text goes online "
                       + "only when you use an AI tool or your phone's voice typing.");
               }
@@ -863,9 +896,53 @@ jobs:
                       entry(line.replace("\t", "  →  "), "shortcuts", line);
               }
 
+              private void backup(Uri uri, boolean saving) {
+                  File guesses = new File(getFilesDir(), "predict.txt");
+                  try {
+                      if (saving) {
+                          String learned = guesses.exists() ? new String(readAll(
+                              new FileInputStream(guesses)), "UTF-8") : "";
+                          try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                              out.write(Backup.write(prefs, learned).getBytes("UTF-8"));
+                          }
+                          toast("Backup saved");
+                      } else {
+                          String text = new String(readAll(
+                              getContentResolver().openInputStream(uri)), "UTF-8");
+                          String learned = Backup.read(prefs, text);
+                          try (OutputStream out = new FileOutputStream(guesses)) {
+                              out.write(learned.getBytes("UTF-8"));
+                          }
+                          prefs.edit().putLong("restored", System.currentTimeMillis()).commit();
+                          toast("Backup restored");
+                          redraw();
+                      }
+                  } catch (Exception e) {
+                      toast(saving ? "Could not save the backup" : "That is not a Zaq Keys backup");
+                  }
+              }
+
+              private static byte[] readAll(InputStream in) throws IOException {
+                  try (InputStream source = in) {
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      byte[] buf = new byte[8192];
+                      int n;
+                      while ((n = source.read(buf)) > 0) {
+                          out.write(buf, 0, n);
+                          if (out.size() > 5_000_000) throw new IOException("too big");
+                      }
+                      return out.toByteArray();
+                  }
+              }
+
               @Override
               protected void onActivityResult(int request, int result, Intent data) {
                   super.onActivityResult(request, result, data);
+                  if ((request == SAVE_BACKUP || request == OPEN_BACKUP)
+                          && result == RESULT_OK && data != null) {
+                      backup(data.getData(), request == SAVE_BACKUP);
+                      return;
+                  }
                   if (request == PICK_PHOTO && result == RESULT_OK && data != null) {
                       savePhoto(data.getData());
                       return;
@@ -1623,6 +1700,71 @@ jobs:
           </adaptive-icon>
           EOF
 
+          cat > app/src/main/java/com/zaq/keys/Backup.java <<'EOF'
+          package com.zaq.keys;
+
+          import android.content.SharedPreferences;
+          import java.util.*;
+          import org.json.*;
+
+          // Turns your settings into a file and back. API keys are stored elsewhere, so never included.
+          class Backup {
+              // these only make sense on the phone that wrote them
+              private static final List<String> SKIP = Arrays.asList("forget", "restored", "lastClip");
+
+              static String write(SharedPreferences prefs, String learned) throws JSONException {
+                  JSONObject all = new JSONObject();
+                  for (Map.Entry<String, ?> e : prefs.getAll().entrySet()) {
+                      String key = e.getKey();
+                      Object v = e.getValue();
+                      if (SKIP.contains(key)) continue;
+                      if (key.equals("clips")) v = pinned((String) v);
+                      String type = v instanceof Boolean ? "b" : v instanceof Integer ? "i"
+                          : v instanceof Long ? "l" : v instanceof Float ? "f"
+                          : v instanceof Set ? "set" : "s";
+                      if (v instanceof Set) v = new JSONArray((Set<?>) v);
+                      all.put(key, new JSONObject().put("t", type).put("v", v));
+                  }
+                  return new JSONObject().put("app", "zaqkeys").put("prefs", all)
+                      .put("predict", learned).toString();
+              }
+
+              private static String pinned(String clips) throws JSONException {
+                  JSONArray from = new JSONArray(clips), to = new JSONArray();
+                  for (int i = 0; i < from.length(); i++)
+                      if (from.getJSONObject(i).optBoolean("p")) to.put(from.getJSONObject(i));
+                  return to.toString();
+              }
+
+              // returns the learned next words; throws, changing nothing, if the file is wrong
+              static String read(SharedPreferences prefs, String text) throws JSONException {
+                  JSONObject file = new JSONObject(text);
+                  if (!file.optString("app").equals("zaqkeys")) throw new JSONException("not a backup");
+                  JSONObject all = file.getJSONObject("prefs");
+                  SharedPreferences.Editor edit = prefs.edit().clear();
+                  edit.putLong("forget", prefs.getLong("forget", 0));
+                  for (Iterator<String> keys = all.keys(); keys.hasNext(); ) {
+                      String key = keys.next();
+                      if (SKIP.contains(key)) continue;
+                      JSONObject one = all.getJSONObject(key);
+                      String type = one.getString("t");
+                      if (type.equals("b")) edit.putBoolean(key, one.getBoolean("v"));
+                      else if (type.equals("i")) edit.putInt(key, one.getInt("v"));
+                      else if (type.equals("l")) edit.putLong(key, one.getLong("v"));
+                      else if (type.equals("f")) edit.putFloat(key, (float) one.getDouble("v"));
+                      else if (type.equals("set")) {
+                          Set<String> set = new HashSet<>();
+                          JSONArray a = one.getJSONArray("v");
+                          for (int i = 0; i < a.length(); i++) set.add(a.getString(i));
+                          edit.putStringSet(key, set);
+                      } else edit.putString(key, one.getString("v"));
+                  }
+                  edit.commit();
+                  return file.optString("predict");
+              }
+          }
+          EOF
+
           cat > app/src/main/java/com/zaq/keys/Engine.java <<'EOF'
           package com.zaq.keys;
 
@@ -1639,6 +1781,20 @@ jobs:
               private final Map<String, String> fixes = new HashMap<>();
               private final Map<String, String[]> next = new HashMap<>();
               private final Map<String, String> shortcuts = new HashMap<>();
+              // lookups by spelling and by first letter, so typing stays quick
+              private final Map<String, String> byFold = new HashMap<>();
+              private final Map<Character, List<Integer>> byLetter = new HashMap<>();
+              private final Map<String, String> corrected = new HashMap<>();
+
+              // Nigerian Pidgin and local words that must never be "corrected"
+              private static final String LOCAL = "abeg abi sha sef wetin wahala dey don una wan pikin "
+                  + "oga omo ehen comot sabi japa sapa gist naija jare biko nawa shey oya abi ehn chai "
+                  + "nna ogbonge kpele pele ejo jowo bawo kilode daadaa oseun ese ekaaro ekaasan ekale "
+                  + "kedu daalu nagode sannu yauwa ina kai walahi wallahi haba insha mashallah "
+                  + "alhamdulillah inshallah aunty broda sista padi ginger kolo mumu yawa shakara "
+                  + "vex chop waka kuku sotey abeggi dem am nor neva fit tey nepa garri eba amala "
+                  + "egusi suya jollof okada keke danfo naira kobo lagos abuja ibadan kano enugu ilorin "
+                  + "waec neco jamb utme";
               final String lang;
 
               Engine(Context c, String lang) {
@@ -1654,6 +1810,7 @@ jobs:
 
               // personal dictionary and word shortcuts, set in the app
               void reload(Context c) {
+                  corrected.clear();
                   learned.clear();
                   shortcuts.clear();
                   android.content.SharedPreferences p = c.getSharedPreferences("zaq", 0);
@@ -1685,6 +1842,7 @@ jobs:
                   put("good", "morning", "night", "luck");
                   put("what", "is", "are", "do");
                   put("the", "same", "best", "first");
+                  for (String w : LOCAL.split(" ")) add(w);
               }
 
               private void put(String k, String... v) { next.put(k, v); }
@@ -1697,12 +1855,19 @@ jobs:
 
               private void add(String w) {
                   if (w.isEmpty() || rank.containsKey(w)) return;
+                  String f = fold(w);
+                  if (f.isEmpty()) return;
                   rank.put(w, words.size());
+                  if (!byFold.containsKey(f)) byFold.put(f, w);
+                  List<Integer> same = byLetter.get(f.charAt(0));
+                  if (same == null) byLetter.put(f.charAt(0), same = new ArrayList<>());
+                  same.add(words.size());
                   words.add(w);
-                  plain.add(fold(w));
+                  plain.add(f);
               }
 
               void learn(Context c, String w) {
+                  corrected.clear();
                   learned.add(w.toLowerCase(Locale.ROOT));
                   c.getSharedPreferences("zaq", 0).edit()
                       .putStringSet("learned", new HashSet<>(learned)).apply();
@@ -1725,13 +1890,19 @@ jobs:
                       return out.equals(typed) ? null : out;
                   }
                   if (s.length() < 3 || rank.containsKey(s)) return null;
-                  String f = fold(s);
-                  for (int i = 0; i < words.size(); i++)
-                      if (plain.get(i).equals(f)) return match(typed, words.get(i));
-                  for (int i = 0; i < words.size(); i++) {
-                      String p = plain.get(i);
-                      if (p.charAt(0) == f.charAt(0) && oneEdit(f, p)) return match(typed, words.get(i));
-                  }
+                  if (!corrected.containsKey(s)) corrected.put(s, closest(fold(s)));
+                  String found = corrected.get(s);
+                  return found == null ? null : match(typed, found);
+              }
+
+              private String closest(String f) {
+                  if (f.isEmpty()) return null;
+                  String same = byFold.get(f);
+                  if (same != null) return same;
+                  List<Integer> start = byLetter.get(f.charAt(0));
+                  if (start != null)
+                      for (int i : start)
+                          if (oneEdit(f, plain.get(i))) return words.get(i);
                   return null;
               }
 
@@ -1769,7 +1940,9 @@ jobs:
                           found.add(match(typed, mine));
                   String fix = correct(typed);
                   if (fix != null && !found.contains(fix)) found.add(fix);
-                  for (int i = 0; i < words.size() && found.size() < 3; i++) {
+                  List<Integer> start = f.isEmpty() ? null : byLetter.get(f.charAt(0));
+                  for (int n = 0; start != null && n < start.size() && found.size() < 3; n++) {
+                      int i = start.get(n);
                       if (plain.get(i).length() > f.length() && plain.get(i).startsWith(f)) {
                           String m = match(typed, words.get(i));
                           if (!found.contains(m)) found.add(m);
@@ -1857,10 +2030,17 @@ jobs:
               }
 
               private float dp(float v) { return v * d; }
-              private float rowH() { return dp(prefs.getInt("height", 52)); }
-              private float barH() { return dp(48); }
+              private boolean wide() {
+                  return getResources().getConfiguration().orientation
+                      == Configuration.ORIENTATION_LANDSCAPE;
+              }
+              private float rowH() {
+                  float h = prefs.getInt("height", 52);
+                  return dp(wide() ? Math.min(40, h * 0.72f) : h);
+              }
+              private float barH() { return dp(wide() ? 40 : 48); }
               private float toolH() {
-                  return dp((prefs.getBoolean("homebar", true) ? 68 : 50) + prefs.getInt("lift", 0));
+                  return dp((prefs.getBoolean("homebar", true) && !wide() ? 68 : 50) + prefs.getInt("lift", 0));
               }
 
               @Override
@@ -3344,6 +3524,7 @@ jobs:
               static class Clip {
                   final String text;
                   boolean pinned;
+                  long at = System.currentTimeMillis();
                   Clip(String text, boolean pinned) { this.text = text; this.pinned = pinned; }
               }
 
@@ -3356,6 +3537,10 @@ jobs:
               private SoundPool pool;
               private int sTap, sDel, sMod;
               private long lastShift, lastSpace;
+              // the last suggestions, so the same text is not worked out twice
+              private String seenText;
+              private String[] seenWords;
+              private long restored;
               private boolean autoSpace;
               private String undoTyped, undoDone;
               private SpeechRecognizer speech;
@@ -3370,6 +3555,7 @@ jobs:
                   engine = new Engine(this, "en");
                   predictor = new Predictor(new java.io.File(getFilesDir(), "predict.txt"));
                   forgot = prefs.getLong("forget", 0);
+                  restored = prefs.getLong("restored", 0);
                   loadClips();
                   pool = new SoundPool.Builder().setMaxStreams(4).setAudioAttributes(
                       new AudioAttributes.Builder()
@@ -3384,6 +3570,7 @@ jobs:
               @Override
               public void onDestroy() {
                   stopSpeech();
+                  syncRestore();
                   syncForget();
                   predictor.save();
                   pool.release();
@@ -3406,7 +3593,10 @@ jobs:
                   request++;
                   view.reset();
                   view.loadStyle();
+                  syncRestore();
                   engine.reload(this);
+                  seenText = null;
+                  expireClips();
                   syncForget();
                   if (!languages().contains(engine.lang)) engine = new Engine(this, "en");
                   shift = 0;
@@ -3421,6 +3611,7 @@ jobs:
               public void onFinishInputView(boolean finishing) {
                   request++;
                   if (view != null) view.reset();
+                  syncRestore();
                   syncForget();
                   predictor.save();
                   stopSpeech();
@@ -3471,8 +3662,12 @@ jobs:
                                   | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES) != 0 ? 1 : 0;
                   }
                   if (on("suggest") && plain()) {
-                      String typed = word();
-                      view.setSuggestions(suggestions(typed));
+                      String text = before(120);
+                      if (!text.equals(seenText)) {
+                          seenWords = suggestions(word());
+                          seenText = text;
+                      }
+                      view.setSuggestions(seenWords.clone());
                   } else {
                       view.setSuggestions(new String[]{"", "", ""});
                   }
@@ -3518,6 +3713,32 @@ jobs:
                   if (!on("learnNext") || !plain() || info == null
                           || (info.imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0) return;
                   predictor.learn(engine.lang, before(120));
+              }
+
+              // after a backup is restored in the app, drop what is held in memory
+              private void syncRestore() {
+                  long at = prefs.getLong("restored", 0);
+                  if (at == restored) return;
+                  restored = at;
+                  predictor = new Predictor(new java.io.File(getFilesDir(), "predict.txt"));
+                  engine = new Engine(this, engine.lang);
+                  clips.clear();
+                  loadClips();
+                  seenText = null;
+              }
+
+              private void expireClips() {
+                  if (!on("clipExpire")) return;
+                  long old = System.currentTimeMillis() - 60 * 60 * 1000L;
+                  boolean gone = false;
+                  for (Iterator<Clip> i = clips.iterator(); i.hasNext(); ) {
+                      Clip c = i.next();
+                      if (!c.pinned && c.at < old) {
+                          i.remove();
+                          gone = true;
+                      }
+                  }
+                  if (gone) saveClips();
               }
 
               private void syncForget() {
@@ -3730,6 +3951,7 @@ jobs:
                       ic.commitText(undoTyped, 1);
                       ic.endBatchEdit();
                       engine.learn(this, undoTyped);
+                      seenText = null;
                   } else {
                       sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
                   }
@@ -3745,6 +3967,7 @@ jobs:
                   if (s.startsWith("\u00ab")) {
                       s = typed;
                       engine.learn(this, typed);
+                      seenText = null;
                   }
                   ic.beginBatchEdit();
                   ic.deleteSurroundingText(typed.length(), 0);
@@ -3806,6 +4029,7 @@ jobs:
               }
 
               private void readClip() {
+                  syncRestore();
                   if (!on("clipSave")) return;
                   try {
                       ClipData clip = ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
@@ -3833,7 +4057,9 @@ jobs:
                       JSONArray a = new JSONArray(prefs.getString("clips", "[]"));
                       for (int i = 0; i < a.length(); i++) {
                           JSONObject o = a.getJSONObject(i);
-                          clips.add(new Clip(o.getString("t"), o.getBoolean("p")));
+                          Clip c = new Clip(o.getString("t"), o.getBoolean("p"));
+                          c.at = o.optLong("at", c.at);
+                          clips.add(c);
                       }
                   } catch (JSONException ignored) { }
               }
@@ -3843,7 +4069,7 @@ jobs:
                   JSONArray a = new JSONArray();
                   try {
                       for (Clip c : clips)
-                          a.put(new JSONObject().put("t", c.text).put("p", c.pinned));
+                          a.put(new JSONObject().put("t", c.text).put("p", c.pinned).put("at", c.at));
                   } catch (JSONException ignored) { }
                   prefs.edit().putString("clips", a.toString()).apply();
               }
@@ -3856,6 +4082,7 @@ jobs:
               void togglePin(int i) {
                   if (i >= clips.size()) return;
                   clips.get(i).pinned = !clips.get(i).pinned;
+                  clips.get(i).at = System.currentTimeMillis();
                   saveClips();
                   view.rebuild();
               }
@@ -4135,6 +4362,7 @@ jobs:
 
               void openClipboard() {
                   readClip();
+                  expireClips();
                   view.show(4);
               }
 
@@ -4153,7 +4381,7 @@ jobs:
                       return;
                   }
                   String code = all.get((all.indexOf(engine.lang) + 1) % all.size());
-                  engine = new Engine(this, code);
+                  { engine = new Engine(this, code); seenText = null; }
                   Locale l = new Locale(code);
                   flash(l.getDisplayLanguage(l));
                   view.show(0);
@@ -4214,7 +4442,7 @@ jobs:
                   if (code.equals("settings")) openSettings();
                   else if (code.equals("emoji")) view.show(3);
                   else {
-                      if (!code.equals(engine.lang)) engine = new Engine(this, code);
+                      if (!code.equals(engine.lang)) { engine = new Engine(this, code); seenText = null; }
                       view.show(0);
                       refresh();
                   }
